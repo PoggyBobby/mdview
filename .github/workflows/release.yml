@@ -1,26 +1,44 @@
 name: release
 
-# Pushing a tag like v2.0.0 builds the packages and publishes them as a GitHub release.
+# A pushed tag like v2.3.0 (made by scripts/release.sh) goes through: checks -> full tests on both platforms ->
+# packages -> published release. If any step fails nothing is published, so installed copies never see a broken update.
 on:
   push:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The tag matches VERSION, has release notes, and sits on main
+        run: |
+          V=$(tr -d '[:space:]' < VERSION)
+          test "v$V" = "$GITHUB_REF_NAME"
+          grep -q "^## $V\$" CHANGELOG.md
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+
+  test:
+    needs: check
+    uses: ./.github/workflows/test.yml
+
   macos:
+    needs: test
     runs-on: macos-15
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Check the tag matches VERSION
-        run: test "v$(tr -d '[:space:]' < VERSION)" = "$GITHUB_REF_NAME"
-      - name: Package (universal app, zip)
+      - name: Package (universal app)
         run: packaging/macos.sh
-      - name: Smoke test the packaged app
+      - name: Both architectures are present and the app renders
         run: |
-          lipo -archs build/MDView.app/Contents/MacOS/MDView | grep -q 'x86_64' && lipo -archs build/MDView.app/Contents/MacOS/MDView | grep -q 'arm64'
+          lipo -archs build/MDView.app/Contents/MacOS/MDView | grep -q x86_64
+          lipo -archs build/MDView.app/Contents/MacOS/MDView | grep -q arm64
           MDVIEW_SNAPSHOT_DELAY=5 build/MDView.app/Contents/MacOS/MDView --snapshot out.html samples/Sample.md
           grep -q 'class="footnotes"' out.html
       - uses: actions/upload-artifact@v4
@@ -29,13 +47,14 @@ jobs:
           path: dist/MDView-macos.zip
 
   linux:
+    needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Package (tarball and .deb)
         run: packaging/linux.sh
-      - name: Install the .deb and render with it
+      - name: The .deb installs and renders
         run: |
           sudo apt-get update
           sudo apt-get install -y ./dist/mdview.deb xvfb
@@ -51,6 +70,8 @@ jobs:
   publish:
     needs: [macos, linux]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -59,9 +80,14 @@ jobs:
           merge-multiple: true
       - name: Checksums
         run: cd dist && sha256sum MDView-macos.zip mdview-linux.tar.gz mdview.deb > SHA256SUMS && cat SHA256SUMS
-      - name: Publish the release
+      - name: Release notes from CHANGELOG.md
+        run: |
+          V=${GITHUB_REF_NAME#v}
+          awk -v v="$V" '/^## /{on=($2==v); next} on' CHANGELOG.md > notes.md
+          test -s notes.md
+      - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --title "mdview ${GITHUB_REF_NAME#v}" --notes-file docs/release-notes.md \
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "mdview ${GITHUB_REF_NAME#v}" --notes-file notes.md \
             dist/MDView-macos.zip dist/mdview.deb dist/mdview-linux.tar.gz dist/SHA256SUMS

@@ -65,13 +65,11 @@ enum Roots {
         return byName[name.lowercased()].map { URL(fileURLWithPath: $0) }
     }
 
-    /// Names of the Markdown notes under `root` (no extension), for [[wikilink]] completion.
-    static func noteNames(in root: URL) -> [String] {
+    /// Paths of the Markdown notes under `root`, for completion, quick open and backlinks.
+    static func noteFiles(in root: URL) -> [String] {
         _ = resolve(name: "", in: root)                     // builds or reuses the index
         let files = indexes[root.standardizedFileURL.path]?.byName.values.map { $0 } ?? []
-        let names = files.filter { mdExtensions.contains(($0 as NSString).pathExtension.lowercased()) }
-            .map { (($0 as NSString).lastPathComponent as NSString).deletingPathExtension }
-        return Array(Set(names).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }.prefix(5000))
+        return files.filter { mdExtensions.contains(($0 as NSString).pathExtension.lowercased()) }
     }
 
     /// Obsidian-style link target: relative to the file's folder first, then by name anywhere in the root.
@@ -172,6 +170,9 @@ enum Template {
         return json.replacingOccurrences(of: "\u{2028}", with: "\\u2028").replacingOccurrences(of: "\u{2029}", with: "\\u2029")
     }
 
+    /// The user's own stylesheet for the preview and exports; the app sets this, Quick Look leaves it empty.
+    static var userCSS: () -> String = { "" }
+
     static func encodedPath(_ path: String) -> String {
         path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path
     }
@@ -199,6 +200,7 @@ enum Template {
             .replacingOccurrences(of: "@@TITLE@@", with: escapeHTML(fileURL?.lastPathComponent ?? "MDView"))
             .replacingOccurrences(of: "@@BODYCLASS@@", with: classes.joined(separator: " "))
             .replacingOccurrences(of: "@@SCROLL@@", with: String(scrollY))
+            .replacingOccurrences(of: "@@USERCSS@@", with: userCSS().replacingOccurrences(of: "</", with: "<\\/"))
             .replacingOccurrences(of: "@@EXTRA@@", with: extra.replacingOccurrences(of: "</", with: "<\\/"))
             .replacingOccurrences(of: "@@MD@@", with: markdown.map(jsString) ?? "null")
     }
@@ -214,6 +216,8 @@ enum HTMLExport {
         head += "<title>\(escapeHTML(title))</title>"
         if math { head += "<style>\(katexCSS())</style>" }
         head += "<style>\(Template.css)</style>"
+        let user = Template.userCSS().replacingOccurrences(of: "</", with: "<\\/")
+        if !user.isEmpty { head += "<style>\(user)</style>" }
         let content = inlineImages(in: body, fileURL: fileURL)
         return "<!doctype html>\n<html lang=\"en\">\n<head>\(head)</head>\n<body>\n<main id=\"content\">\n\(content)\n</main>\n</body>\n</html>\n"
     }

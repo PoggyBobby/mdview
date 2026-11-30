@@ -4,7 +4,8 @@
    Page -> host: window.webkit.messageHandlers.mdv.postMessage({type, ...}) with types
      scroll, toc, wikilink, copy, title, open, openPanel, rendered,
      save {text}, dirty {dirty}, mode {mode}, pref {key, value}, action {name},
-     setting {key, value}, image {id, name, mime, data}, notes {} */
+     setting {key, value}, image {id, name, mime, data}, notes {}, backlinks {},
+     copyRich {html, text}, saveFile {name, data}, history {}, historyGet {id} */
 (function () {
   'use strict';
   const $ = id => document.getElementById(id);
@@ -58,7 +59,7 @@
     },
     code({ text, lang }) {
       const l = (lang || '').trim().split(/\s+/)[0].toLowerCase();
-      if (l === 'mermaid') return `<div class="mermaid" data-src="${esc(text)}"></div>\n`;
+      if (l === 'mermaid') return `<div class="mermaid" data-src="${esc(text)}" data-code="${esc(text)}"></div>\n`;
       let body, cls = 'hljs';
       if (l && text.length <= HIGHLIGHT_LIMIT && hljs.getLanguage(l)) {
         body = hljs.highlight(text, { language: l, ignoreIllegals: true }).value; cls += ' language-' + esc(l);
@@ -118,7 +119,7 @@
       const m = /^\$\$\n?([\s\S]+?)\n?\$\$[ \t]*(?:\n+|$)/.exec(src);
       if (m) return { type: 'mathBlock', raw: m[0], text: m[1].trim() };
     },
-    renderer(t) { return `<div class="math-block">${tex(t.text, true)}</div>\n`; }
+    renderer(t) { return `<div class="math-block" data-code="${esc(t.text)}"><button class="copy" type="button">Copy</button>${tex(t.text, true)}</div>\n`; }
   };
   const mathInline = {
     name: 'mathInline', level: 'inline',
@@ -213,7 +214,7 @@
     mermaid.initialize({ startOnLoad: false, theme: isDark() ? 'dark' : 'neutral', securityLevel: 'strict', suppressErrorRendering: true });
     for (const n of nodes) {
       const src = n.dataset.src; delete n.dataset.src;
-      try { const { svg } = await mermaid.render('mmd' + (++mermaidSeq), src); if (generation === renderGen) n.innerHTML = svg; }
+      try { const { svg } = await mermaid.render('mmd' + (++mermaidSeq), src); if (generation === renderGen) n.innerHTML = '<button class="copy" type="button">Copy</button>' + svg; }
       catch (e) { n.classList.add('error'); n.innerHTML = `<pre>${esc(String(e && e.message || e))}</pre>`; }
     }
   }
@@ -236,7 +237,7 @@
       });
       frag.appendChild(ul);
     }
-    toc.replaceChildren(frag);
+    $('toc-outline').replaceChildren(frag);
     spy();
   }
   function spy() {
@@ -306,7 +307,7 @@
   document.addEventListener('click', e => {
     const btn = e.target.closest('button.copy');
     if (btn) {
-      const code = btn.parentNode.querySelector('code'); const text = code ? code.innerText : '';
+      const code = btn.parentNode.querySelector('code'); const text = btn.parentNode.dataset.code !== undefined ? btn.parentNode.dataset.code : (code ? code.innerText : '');
       const done = () => { btn.textContent = 'Copied'; btn.classList.add('done'); setTimeout(() => { btn.textContent = 'Copy'; btn.classList.remove('done'); }, 1200); };
       const viaApp = () => { post('copy', { text }); done(); };
       if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, viaApp); else viaApp();
@@ -314,8 +315,10 @@
     }
     const box = e.target.closest('main input[type=checkbox]');
     if (box) { toggleTask(box); return; }
+    const pic = e.target.closest('main img');
+    if (pic && !pic.closest('a')) { $('lightbox').firstElementChild.src = pic.currentSrc || pic.src; $('lightbox').hidden = false; return; }
     const a = e.target.closest('a'); if (!a) return;
-    if (a.dataset.path) { e.preventDefault(); post('open', { path: a.dataset.path }); return; }
+    if (a.dataset.path) { e.preventDefault(); post('open', { path: a.dataset.path, newWindow: e.metaKey || e.ctrlKey }); return; }
     const href = a.getAttribute('href') || '';
     if (href.startsWith('#')) {
       e.preventDefault();
@@ -330,7 +333,7 @@
     if (href.startsWith('wiki:')) {
       e.preventDefault();
       const [t, anchor] = href.slice(5).split('#');
-      post('wikilink', { target: decodeURIComponent(t), anchor: anchor ? decodeURIComponent(anchor) : '' });
+      post('wikilink', { target: decodeURIComponent(t), anchor: anchor ? decodeURIComponent(anchor) : '', newWindow: e.metaKey || e.ctrlKey });
     }
   });
   document.addEventListener('dblclick', e => {
@@ -708,6 +711,114 @@
     edit(a, b, text, multi ? a : Math.max(a, s + d0), multi ? a + text.length : Math.max(a, en + d));
   }
 
+  // ---------- tables ----------
+  const SEP_ROW = /^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$/;
+  function splitRow(line) {                   // "| a | b |" -> ["a", "b"]; "\|" stays inside its cell
+    let t = line.trim(); if (t.startsWith('|')) t = t.slice(1); if (/(^|[^\\])\|$/.test(t)) t = t.slice(0, -1);
+    const cells = []; let cur = '';
+    for (let i = 0; i < t.length; i++) {
+      if (t[i] === '\\' && t[i + 1] === '|') { cur += '\\|'; i++; }
+      else if (t[i] === '|') { cells.push(cur.trim()); cur = ''; }
+      else cur += t[i];
+    }
+    cells.push(cur.trim());
+    return cells;
+  }
+  function tableAt(pos) {                     // the table the caret is in: {start, end, rows, row, col} or null
+    const v = editor.value, isRow = l => /^\s*\|/.test(l);
+    let a = v.lastIndexOf('\n', pos - 1) + 1, b = v.indexOf('\n', pos); if (b < 0) b = v.length;
+    if (!isRow(v.slice(a, b))) return null;
+    const caretLineStart = a;
+    while (a > 0) { const p = v.lastIndexOf('\n', a - 2) + 1; if (!isRow(v.slice(p, a - 1))) break; a = p; }
+    while (b < v.length) { let n = v.indexOf('\n', b + 1); if (n < 0) n = v.length; if (!isRow(v.slice(b + 1, n))) break; b = n; }
+    const lines = v.slice(a, b).split('\n');
+    if (lines.length < 2 || !SEP_ROW.test(lines[1]) || !lines[1].includes('-')) return null;
+    const row = countLines(v.slice(a, caretLineStart + 1), undefined);
+    const before = v.slice(caretLineStart, pos), col = Math.max(0, splitRow(before + '|x').length - 2 + (/^\s*\|/.test(before) ? 0 : 1));
+    return { start: a, end: b, rows: lines.map(splitRow), row, col, indent: /^\s*/.exec(lines[0])[0] };
+  }
+  function formatTable(t) {                   // pad every column to its widest cell; returns {text, cellAt(row, col) -> [from, to]}
+    const cols = Math.max(...t.rows.map(r => r.length)), align = [], width = [];
+    for (let c = 0; c < cols; c++) {
+      const sep = t.rows[1][c] || '---';
+      align[c] = sep.startsWith(':') && sep.endsWith(':') ? 'c' : sep.endsWith(':') ? 'r' : sep.startsWith(':') ? 'l' : '';
+      width[c] = Math.max(3, ...t.rows.map((r, i) => i === 1 ? 3 : (r[c] || '').length));
+    }
+    const spots = [], out = [];
+    t.rows.forEach((r, i) => {
+      let line = t.indent + '|'; const at = [];
+      for (let c = 0; c < cols; c++) {
+        let cell = r[c] || '';
+        if (i === 1) cell = (align[c] === 'c' || align[c] === 'l' ? ':' : '-') + '-'.repeat(width[c] - 2) + (align[c] === 'c' || align[c] === 'r' ? ':' : '-');
+        const pad = width[c] - cell.length, left = i !== 1 && align[c] === 'r' ? pad : i !== 1 && align[c] === 'c' ? pad >> 1 : 0;
+        at.push([line.length + 1 + left, line.length + 1 + left + cell.length]);
+        line += ' ' + ' '.repeat(left) + cell + ' '.repeat(pad - left) + ' |';
+      }
+      spots.push(at); out.push(line);
+    });
+    const offs = []; let o = 0; for (const l of out) { offs.push(o); o += l.length + 1; }
+    return { text: out.join('\n'), cols, cellAt: (row, col) => spots[row][col].map(x => t.start + offs[row] + x) };
+  }
+  function tableKey(e) {                      // Tab / Shift+Tab move between cells, Enter adds a row; true when handled
+    if (editor.selectionStart !== editor.selectionEnd && !tableAt(editor.selectionEnd)) return false;
+    const t = tableAt(editor.selectionStart); if (!t) return false;
+    e.preventDefault();
+    let row = t.row, col = t.col;
+    const cols = Math.max(...t.rows.map(r => r.length)), blank = () => Array(cols).fill('');
+    if (e.key === 'Enter') {
+      if (row >= 2 && t.rows[row].every(c => !c) ) {                   // Enter on an empty row: drop it and leave the table
+        t.rows.splice(row, 1); const f = formatTable(t); edit(t.start, t.end, f.text + '\n', t.start + f.text.length + 1); return true;
+      }
+      row = Math.max(row, 1) + 1; t.rows.splice(row, 0, blank()); col = 0;
+    } else if (e.shiftKey) {
+      col--; if (col < 0) { row--; if (row === 1) row = 0; col = cols - 1; }
+      if (row < 0) { row = 0; col = 0; }
+    } else {
+      col++; if (col >= cols) { row++; if (row === 1) row = 2; col = 0; }
+      if (row >= t.rows.length) t.rows.push(blank());
+    }
+    const f = formatTable(t), [from, to] = f.cellAt(row, Math.min(col, f.cols - 1));
+    edit(t.start, t.end, f.text, from, to);
+    return true;
+  }
+
+  // ---------- brackets and quotes ----------
+  const PAIRS = { '(': ')', '[': ']', '{': '}', '"': '"', '`': '`' }, WRAPS = Object.assign({ '*': '*' }, PAIRS);
+  function pairKey(e) {                       // true when the key was handled
+    if (settings.autoPair === false || e.metaKey || e.ctrlKey || e.altKey) return false;
+    const v = editor.value, s = editor.selectionStart, en = editor.selectionEnd, k = e.key;
+    if (k === 'Backspace') {
+      if (s === en && s > 0 && PAIRS[v[s - 1]] && PAIRS[v[s - 1]] === v[s]) { e.preventDefault(); edit(s - 1, s + 1, ''); return true; }
+      return false;
+    }
+    if (k.length !== 1) return false;
+    if (s !== en) {
+      if (!WRAPS[k]) return false;
+      e.preventDefault(); edit(s, en, k + v.slice(s, en) + WRAPS[k], s + 1, en + 1); return true;
+    }
+    if ((k === ')' || k === ']' || k === '}' || k === '"' || k === '`') && v[s] === k) { e.preventDefault(); editor.setSelectionRange(s + 1, s + 1); return true; }   // type over the closer
+    if (!PAIRS[k]) return false;
+    const next = v[s] || '', prev = v[s - 1] || '';
+    if (/[\p{L}\p{N}]/u.test(next)) return false;
+    if ((k === '"' || k === '`') && (/[\p{L}\p{N}]/u.test(prev) || prev === k)) return false;
+    e.preventDefault(); edit(s, s, k + PAIRS[k], s + 1); return true;
+  }
+
+  // ---------- pasting text ----------
+  function pasteText(e) {                     // true when the paste was handled here
+    const dt = e.clipboardData; if (!dt) return false;
+    const text = dt.getData('text/plain') || '', html = dt.getData('text/html') || '';
+    const s = editor.selectionStart, en = editor.selectionEnd, sel = editor.value.slice(s, en);
+    if (s !== en && /^(https?:\/\/|mailto:)\S+$/.test(text.trim()) && !/^(https?:\/\/|mailto:)\S+$/.test(sel.trim()) && !sel.includes('\n')) {
+      e.preventDefault(); edit(s, en, `[${sel}](${text.trim()})`); return true;        // a URL pasted onto text makes a link
+    }
+    if (settings.pasteMarkdown !== false && html && MDVConvert.isRich(html)) {
+      const md = MDVConvert.htmlToMarkdown(html);
+      if (md && md !== text.trim()) { e.preventDefault(); edit(s, en, md); return true; }
+    }
+    return false;
+  }
+
   // ---------- task boxes in the preview ----------
   const TASK_RE = /^(\s*(?:>\s?)*(?:[-*+]|\d+[.)])\s+\[)([ xX])(\](?:\s|$))/;
   function toggleTask(box) {                  // tick a box in the preview -> flip the matching "[ ]" in the source
@@ -752,7 +863,7 @@
     reader.readAsDataURL(file);
   }
   const imageFiles = dt => Array.from((dt && dt.files) || []).filter(f => /^image\//.test(f.type));
-  editor.addEventListener('paste', e => { const files = imageFiles(e.clipboardData); if (files.length) { e.preventDefault(); files.forEach(insertImage); } });
+  editor.addEventListener('paste', e => { const files = imageFiles(e.clipboardData); if (files.length) { e.preventDefault(); files.forEach(insertImage); } else pasteText(e); });
   editor.addEventListener('dragover', e => { if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) e.preventDefault(); });
   editor.addEventListener('drop', e => { const files = imageFiles(e.dataTransfer); if (files.length) { e.preventDefault(); editor.focus({ preventScroll: true }); files.forEach(insertImage); } });
 
@@ -767,8 +878,8 @@
     if (Date.now() - notesAt > 15000) { notesAt = Date.now(); post('notes', {}); }
     if (!notes) return;
     const q = m[1].toLowerCase(), starts = [], has = [];
-    for (const name of notes) {
-      const l = name.toLowerCase();
+    for (const note of notes) {
+      const name = note.name, l = name.toLowerCase();
       if (l.startsWith(q)) { starts.push(name); if (starts.length >= 8) break; } else if (q && has.length < 8 && l.includes(q)) has.push(name);
     }
     compItems = starts.concat(has).slice(0, 8); compStart = s - m[1].length;
@@ -831,6 +942,110 @@
   });
   document.addEventListener('keydown', e => { if (e.key === 'Escape' && !settingsBox.hidden) { e.stopPropagation(); closeSettings(); } }, true);
 
+  // ---------- quick open ----------
+  const palette = $('palette'), palInput = $('pal-input'), palList = $('pal-list');
+  let palItems = [], palSel = 0;
+  function score(name, q) {                   // higher is better, -1 is no match: prefix, word start, substring, then letters in order
+    const l = name.toLowerCase();
+    if (!q) return 0;
+    if (l.startsWith(q)) return 1000 - l.length;
+    const i = l.indexOf(q);
+    if (i >= 0) return (/[\s\-_/.]/.test(l[i - 1]) ? 700 : 500) - i;
+    let at = -1; for (const ch of q) { at = l.indexOf(ch, at + 1); if (at < 0) return -1; }
+    return 100 - l.length;
+  }
+  function renderPalette() {
+    const q = palInput.value.trim().toLowerCase();
+    palItems = (notes || []).map(n => ({ n, s: score(n.name, q) })).filter(x => x.s >= 0).sort((a, b) => b.s - a.s || a.n.name.localeCompare(b.n.name)).slice(0, 40).map(x => x.n);
+    palSel = Math.min(palSel, Math.max(0, palItems.length - 1));
+    if (!palItems.length) { const li = document.createElement('li'); li.className = 'empty'; li.textContent = notes ? 'No matching notes' : 'Looking for notes…'; palList.replaceChildren(li); return; }
+    palList.replaceChildren(...palItems.map((n, i) => {
+      const li = document.createElement('li'), b = document.createElement('b'), d = document.createElement('span');
+      b.textContent = n.name; d.textContent = n.dir || ''; li.append(b, d); li.dataset.i = i; li.setAttribute('role', 'option'); if (i === palSel) li.className = 'on';
+      return li;
+    }));
+    const on = palList.querySelector('.on'); if (on) on.scrollIntoView({ block: 'nearest' });
+  }
+  function openPalette() {
+    if (document.body.classList.contains('start') && !notes) notes = [];
+    closeMenu(); notesAt = Date.now(); post('notes', {});
+    palette.hidden = false; palInput.value = ''; palSel = 0; renderPalette(); palInput.focus();
+  }
+  function closePalette() { palette.hidden = true; if (mode !== 'read') editor.focus({ preventScroll: true }); }
+  function pickPalette(newWindow) { const n = palItems[palSel]; if (!n) return; closePalette(); post('open', { path: n.path, newWindow: !!newWindow }); }
+  palInput.addEventListener('input', () => { palSel = 0; renderPalette(); });
+  palInput.addEventListener('keydown', e => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); if (palItems.length) { palSel = (palSel + (e.key === 'ArrowDown' ? 1 : palItems.length - 1)) % palItems.length; renderPalette(); } }
+    else if (e.key === 'Enter') { e.preventDefault(); pickPalette(e.metaKey || e.ctrlKey); }
+    else if (e.key === 'Escape') { e.preventDefault(); closePalette(); }
+  });
+  palette.addEventListener('click', e => { const li = e.target.closest('li[data-i]'); if (li) { palSel = +li.dataset.i; pickPalette(e.metaKey || e.ctrlKey); } else if (e.target === palette) closePalette(); });
+
+  // ---------- version history ----------
+  const historyBox = $('history'), histList = $('hist-list');
+  const closeHistory = () => { historyBox.hidden = true; };
+  function openHistory() {
+    if (untitled || !canEdit) return;
+    closeMenu(); historyBox.hidden = false;
+    const li = document.createElement('li'); li.className = 'empty'; li.textContent = 'Loading…'; histList.replaceChildren(li);
+    post('history', {});
+  }
+  function showHistory(items) {
+    if (!items || !items.length) { const li = document.createElement('li'); li.className = 'empty'; li.textContent = 'No earlier versions yet. One is kept each time you save.'; histList.replaceChildren(li); return; }
+    histList.replaceChildren(...items.map(v => {
+      const li = document.createElement('li'), b = document.createElement('b'), d = document.createElement('span');
+      b.textContent = new Date(v.time).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }); d.textContent = `${Number(v.size).toLocaleString()} characters`;
+      li.append(b, d); li.dataset.id = v.id; return li;
+    }));
+  }
+  histList.addEventListener('click', e => { const li = e.target.closest('li[data-id]'); if (li) { closeHistory(); post('historyGet', { id: li.dataset.id }); } });
+  historyBox.addEventListener('click', e => { if (e.target === historyBox) closeHistory(); });
+  $('lightbox').addEventListener('click', () => { $('lightbox').hidden = true; });
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    if (!$('lightbox').hidden) { $('lightbox').hidden = true; e.stopPropagation(); }
+    else if (!historyBox.hidden) { closeHistory(); e.stopPropagation(); }
+  }, true);
+
+  // ---------- copy and export ----------
+  function cleanHTML() {                      // the rendered document (or the selection inside it) as plain, class-free-ish HTML
+    flushRender();
+    const sel = window.getSelection(); let node;
+    if (sel.rangeCount && !sel.isCollapsed && content.contains(sel.anchorNode) && content.contains(sel.focusNode)) { node = document.createElement('div'); node.appendChild(sel.getRangeAt(0).cloneContents()); }
+    else node = content.cloneNode(true);
+    node.querySelectorAll('button.copy, a.anchor, .lang, details.frontmatter, mark.hit').forEach(x => x.tagName === 'MARK' ? x.replaceWith(x.textContent) : x.remove());
+    node.querySelectorAll('.katex-html').forEach(x => x.remove());
+    node.querySelectorAll('[data-line]').forEach(x => x.removeAttribute('data-line'));
+    node.querySelectorAll('img').forEach(i => { i.setAttribute('src', i.src); });
+    return { html: node.innerHTML, text: node.innerText || node.textContent || '' };
+  }
+  function copyRich() {
+    const { html, text } = cleanHTML(); let done = false;
+    const put = e => { e.clipboardData.setData('text/html', html); e.clipboardData.setData('text/plain', text); e.preventDefault(); done = true; };
+    document.addEventListener('copy', put, true);
+    try { document.execCommand('copy'); } catch (e) { } finally { document.removeEventListener('copy', put, true); }
+    if (!done) post('copyRich', { html, text });                       // the page could not reach the clipboard itself
+  }
+  function exportDOCX() {
+    if (!MDVConvert) return;
+    flushRender();
+    MDVConvert.docx(content, document.title).then(bytes => {
+      let bin = ''; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      post('saveFile', { name: fileName.replace(/\.[^.]+$/, '') + '.docx', data: btoa(bin) });
+    }, err => showBanner('Could not build the Word file: ' + (err && err.message || err), [['Dismiss', hideBanner]], true));
+  }
+  function command(name) {                    // actions the page does itself; everything else goes to the app
+    switch (name) {
+      case 'settings': openSettings(); break;
+      case 'quickOpen': openPalette(); break;
+      case 'history': openHistory(); break;
+      case 'copyRich': copyRich(); break;
+      case 'copyHTML': post('copy', { text: cleanHTML().html }); break;
+      case 'exportDOCX': exportDOCX(); break;
+      default: post('action', { name });
+    }
+  }
+
   // ---------- editor events ----------
   let statusIdx = -1, countTimer = null;
   function updateStatus() {
@@ -857,8 +1072,11 @@
   editor.addEventListener('scroll', () => { editor.scrollTop = 0; editor.scrollLeft = 0; });      // the textarea itself never scrolls; #scroller does
   editor.addEventListener('keydown', e => {
     if (e.isComposing || completeKey(e)) return;
-    if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) onEnter(e);
-    else if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) onTab(e);
+    const plain = !e.metaKey && !e.ctrlKey && !e.altKey;
+    if (plain && (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) && tableKey(e)) return;
+    if (e.key === 'Enter' && !e.shiftKey && plain) onEnter(e);
+    else if (e.key === 'Tab' && plain) onTab(e);
+    else pairKey(e);
   });
   editor.addEventListener('keyup', caretMoved);
   editor.addEventListener('mouseup', () => setTimeout(caretMoved, 0));
@@ -874,6 +1092,8 @@
     if (!cmd || e.altKey) return;
     const k = e.key.toLowerCase();
     if (k === ',' && !e.shiftKey) { e.preventDefault(); if (settingsBox.hidden) openSettings(); else closeSettings(); return; }
+    if (k === 't' && !e.shiftKey) { e.preventDefault(); if (palette.hidden) openPalette(); else closePalette(); return; }
+    if ((k === '[' || k === ']') && !e.shiftKey) { e.preventDefault(); post('action', { name: k === '[' ? 'back' : 'forward' }); return; }
     if (document.body.classList.contains('start') || !settingsBox.hidden) return;
     if (k === 's' && !e.shiftKey) { e.preventDefault(); save(); }
     else if (k === 'e' && !e.shiftKey) { e.preventDefault(); MDV.toggleEdit(); }
@@ -888,7 +1108,9 @@
   $('tb-find').addEventListener('click', () => { if (findbar.hidden) openFind(); else closeFind(); });
   $('tb-save').addEventListener('click', save);
   $('tb-more').addEventListener('click', e => { e.stopPropagation(); menu.hidden = !menu.hidden; $('tb-more').classList.toggle('on', !menu.hidden); });
-  menu.addEventListener('click', e => { const b = e.target.closest('button[data-action]'); if (!b) return; closeMenu(); if (b.dataset.action === 'settings') openSettings(); else post('action', { name: b.dataset.action }); });
+  menu.addEventListener('click', e => { const b = e.target.closest('button[data-action]'); if (!b) return; closeMenu(); command(b.dataset.action); });
+  $('tb-back').addEventListener('click', () => post('action', { name: 'back' }));
+  $('tb-fwd').addEventListener('click', () => post('action', { name: 'forward' }));
   document.addEventListener('click', e => { if (!menu.hidden && !e.target.closest('#menu')) closeMenu(); });
   document.addEventListener('keydown', e => { if (e.key === 'Escape' && !menu.hidden) closeMenu(); });
   window.addEventListener('blur', closeMenu);
@@ -919,6 +1141,9 @@
       document.body.classList.toggle('readonly', !canEdit);
       if (extra.editLayout === 'edit' || extra.editLayout === 'split') editLayout = extra.editLayout;
       $('tb-toc').classList.toggle('on', document.body.classList.contains('toc-open'));
+      $('tb-back').hidden = $('tb-fwd').hidden = !(extra.canBack || extra.canForward);
+      $('tb-back').disabled = !extra.canBack; $('tb-fwd').disabled = !extra.canForward;
+      if (document.body.classList.contains('toc-open') && !untitled) post('backlinks', {});
       document.querySelector('.seg button[data-mode="read"]').classList.add('on');
       loadDisk(md);
       first = false;
@@ -945,10 +1170,39 @@
       const link = `![](${encodeURI(path).replace(/\(/g, '%28').replace(/\)/g, '%29')})`;
       edit(editor.selectionStart, editor.selectionEnd, link);
     },
-    setNotes(list) { notes = Array.isArray(list) ? list : []; updateComplete(); },
+    setNotes(list) {                          // [{name, dir, path}] (plain names are accepted too)
+      notes = (Array.isArray(list) ? list : []).map(n => typeof n === 'string' ? { name: n, dir: '', path: '' } : n);
+      updateComplete(); if (!palette.hidden) renderPalette();
+    },
+    setBacklinks(list) {                      // notes that link to this one: [{name, path, text}]
+      const box = $('backlinks'); box.replaceChildren();
+      if (!Array.isArray(list) || !list.length) return;
+      const h6 = document.createElement('h6'); h6.textContent = 'Linked from'; const ul = document.createElement('ul');
+      for (const b of list) {
+        const li = document.createElement('li'), a = document.createElement('a'), sm = document.createElement('small');
+        a.href = '#'; a.dataset.path = b.path; a.textContent = b.name; a.title = b.text || b.name; sm.textContent = b.text || ''; a.appendChild(sm); li.appendChild(a); ul.appendChild(li);
+      }
+      box.append(h6, ul);
+    },
+    setHistory: showHistory,
+    historyText(id, text) {                   // an earlier version, loaded as an unsaved edit so it can be looked at, kept or undone
+      if (typeof text !== 'string') { showBanner('That version could not be read.', [['Dismiss', hideBanner]], true); return; }
+      if (mode === 'read') setMode(editLayout);
+      edit(0, editor.value.length, norm(text), 0);
+      showBanner('This is an earlier version. Save to keep it, or undo to go back.', [['OK', hideBanner]]);
+    },
+    command,
+    updateReady(version) {                    // downloaded and checked; switching needs a restart
+      showBanner(`mdview ${version} is ready to install.`, [
+        ['Restart to update', () => { post('action', { name: 'installUpdate' }); hideBanner(); }],
+        ['See what’s new', () => post('action', { name: 'openRelease' })],
+        ['Later', hideBanner]
+      ]);
+    },
     updateAvailable(version) {
       showBanner(`mdview ${version} is available.`, [
-        ['See what’s new', () => { post('action', { name: 'openRelease' }); hideBanner(); }],
+        ['Update now', () => { post('action', { name: 'downloadUpdate' }); hideBanner(); }],
+        ['See what’s new', () => post('action', { name: 'openRelease' })],
         ['Skip this version', () => { post('action', { name: 'skipUpdate' }); hideBanner(); }],
         ['Later', hideBanner]
       ]);
@@ -969,7 +1223,7 @@
       box.appendChild(ul);
     },
     scrollToHeading(name) { return scrollToId(name); },
-    toggleTOC() { const open = document.body.classList.toggle('toc-open'); $('tb-toc').classList.toggle('on', open); post('toc', { open }); if (open) spy(); return open; },
+    toggleTOC() { const open = document.body.classList.toggle('toc-open'); $('tb-toc').classList.toggle('on', open); post('toc', { open }); if (open) { spy(); if (!untitled) post('backlinks', {}); } return open; },
     find: openFind,
     findNext() { if (findbar.hidden) openFind(); else go(1); },
     findPrev() { if (findbar.hidden) openFind(); else go(-1); },

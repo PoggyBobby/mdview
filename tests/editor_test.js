@@ -67,6 +67,48 @@
     key('Enter'); eq('completion inserts the note', ed.value, 'see [[Alpha Note]]');
     eq('completion list closes', document.getElementById('complete').hidden, true);
 
+    // tables: Tab walks the cells and lines the columns up, Enter adds a row
+    set('| a | b |\n| --- | --- |\n| 1 | 2 |', 3); key('Tab'); eq('tab moves to the next cell', sel(), 'b');
+    key('Tab'); eq('and on to the next row', sel(), '1');
+    key('Tab', true); eq('shift-tab goes back', sel(), 'b');
+    set('| name | n |\n|---|--:|\n| x | 1 |', 2); key('Tab');
+    eq('columns are lined up, alignment kept', ed.value, '| name |   n |\n| ---- | --: |\n| x    |   1 |');
+    set('| a | b |\n| --- | --- |\n| 1 | 2 |', 27); key('Enter'); eq('enter adds a row', ed.value.split('\n').length, 4);
+    key('Enter'); eq('enter on an empty row leaves the table', ed.value.split('\n').length === 4 && ed.value.endsWith('|\n'), true);
+
+    // brackets and quotes
+    set('', 0); key('('); eq('opening bracket adds the closer', ed.value, '()');
+    key(')'); eq('typing the closer steps over it', ed.value + ed.selectionStart, '()2');
+    set('ab', 0, 2); key('['); eq('a bracket wraps the selection', ed.value, '[ab]');
+    set('()', 1); key('Backspace'); eq('backspace removes an empty pair', ed.value, '');
+    set("don", 3); key("'"); eq('apostrophes are left alone', ed.value, 'don');
+    MDV.applySettings({ autoPair: false }); set('', 0); key('('); eq('pairing can be turned off', ed.value, ''); MDV.applySettings({ autoPair: true });
+
+    // pasting
+    eq('rich text becomes markdown', MDVConvert.htmlToMarkdown('<h2>Title</h2><p>Some <b>bold</b>, <i>italic</i> and a <a href="https://x.y/z">link</a>.</p><ul><li>one</li><li>two<ul><li>deep</li></ul></li></ul><table><tr><th>a</th><th>b</th></tr><tr><td>1</td><td>2</td></tr></table>'),
+      '## Title\n\nSome **bold**, *italic* and a [link](https://x.y/z).\n\n- one\n- two\n  - deep\n\n| a | b |\n| --- | --- |\n| 1 | 2 |');
+    eq('google docs wrapper is not bold', MDVConvert.htmlToMarkdown('<b style="font-weight:normal"><p><span style="font-weight:700">Hi</span> there</p></b>'), '**Hi** there');
+    eq('plain styled text is not treated as rich', MDVConvert.isRich('<span style="color:#333">let x = 1</span>'), false);
+    const paste = (types) => { const dt = new DataTransfer(); for (const k in types) dt.setData(k, types[k]); ed.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })); };
+    set('click here', 0, 10); paste({ 'text/plain': 'https://example.com' }); eq('a url pasted onto text makes a link', ed.value, '[click here](https://example.com)');
+    set('', 0); paste({ 'text/plain': 'Bold move', 'text/html': '<p><strong>Bold</strong> move</p>' }); eq('rich paste arrives as markdown', ed.value, '**Bold** move');
+
+    // quick open, version history, backlinks
+    MDV.setNotes([{ name: 'Alpha Note', dir: '', path: '/x/Alpha Note.md' }, { name: 'Beta', dir: 'sub', path: '/x/sub/Beta.md' }]);
+    MDV.command('quickOpen');
+    const pal = document.getElementById('palette'), palIn = document.getElementById('pal-input');
+    MDV.setNotes([{ name: 'Alpha Note', dir: '', path: '/x/Alpha Note.md' }, { name: 'Beta', dir: 'sub', path: '/x/sub/Beta.md' }]);
+    palIn.value = 'bta'; palIn.dispatchEvent(new Event('input'));
+    eq('quick open finds letters in order', pal.hidden === false && document.querySelector('#pal-list li b').textContent, 'Beta');
+    palIn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); eq('escape closes quick open', pal.hidden, true);
+    MDV.setHistory([{ id: '1.md', time: 1700000000000, size: 9 }]);
+    eq('history lists versions', document.querySelectorAll('#hist-list li[data-id]').length, 1);
+    set('current', 0); input(); MDV.historyText('1.md', 'old text\n');
+    eq('an earlier version loads as an unsaved edit', ed.value === 'old text\n' && MDV.isDirty(), true);
+    MDV.setBacklinks([{ name: 'Other', path: '/x/Other.md', text: 'see [[Sample]]' }]);
+    eq('backlinks are listed', document.querySelectorAll('#backlinks li a[data-path]').length, 1);
+    MDV.setBacklinks([]);
+
     // task boxes in the preview write back to the source
     set('- [ ] one\n- [x] two\n', 0); input(); MDV.setMode('split');
     const boxes = document.querySelectorAll('#content input[type=checkbox]');

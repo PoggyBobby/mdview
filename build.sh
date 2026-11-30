@@ -31,7 +31,7 @@ rm -rf build
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APPEX/Contents/MacOS" "$APPEX/Contents/Resources"
 
 copy_resources() {   # $1 = destination Resources folder
-  cp Resources/viewer.html Resources/app.js "$1/"
+  cp Resources/viewer.html Resources/app.js Resources/convert.js "$1/"
   rm -rf "$1/vendor"; cp -R Resources/vendor "$1/vendor"
 }
 

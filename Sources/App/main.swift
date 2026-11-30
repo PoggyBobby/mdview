@@ -1,13 +1,20 @@
 import AppKit
 import WebKit
 import UniformTypeIdentifiers
+import CryptoKit
 
 let appName = "MDView"
 
 // MARK: - Preferences
 
 enum Prefs {
-    static let d = UserDefaults.standard
+    /// Test runs (--snapshot, --self-test) get their own settings and support folder, so they never touch the user's.
+    static let testing = CommandLine.arguments.contains("--snapshot") || CommandLine.arguments.contains("--self-test")
+    static let d: UserDefaults = {
+        guard testing, let suite = UserDefaults(suiteName: "one.sellab.mdview.tests") else { return .standard }
+        if ProcessInfo.processInfo.environment["MDVIEW_KEEP_TEST_PREFS"] == nil { suite.removePersistentDomain(forName: "one.sellab.mdview.tests") }
+        return suite
+    }()
     static var zoom: CGFloat {
         get { let z = d.double(forKey: "zoom"); return z > 0 ? CGFloat(z) : 1 }
         set { d.set(Double(newValue), forKey: "zoom") }
@@ -31,6 +38,15 @@ enum Prefs {
         set { d.set(newValue, forKey: "checkUpdates") }
     }
     static var imageFolder: String { d.string(forKey: "imageFolder") ?? "" }
+    /// On/off settings that default to on.
+    static func flag(_ key: String) -> Bool { d.object(forKey: key) as? Bool ?? true }
+    /// Where mdview keeps its own files: custom.css, version history, downloaded updates.
+    static let support: URL = {
+        if testing { return URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("mdview-tests-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true) }
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? URL(fileURLWithPath: NSHomeDirectory())
+        return base.appendingPathComponent("mdview", isDirectory: true)
+    }()
+    static var customCSS: URL { support.appendingPathComponent("custom.css") }
 
     /// Everything the Settings sheet in the page shows.
     static var settings: [String: Any] {
@@ -42,6 +58,7 @@ enum Prefs {
          "imageFolder": imageFolder,
          "externalEditor": editorApp ?? "",
          "checkUpdates": checkUpdates,
+         "autoUpdate": flag("autoUpdate"), "autoPair": flag("autoPair"), "pasteMarkdown": flag("pasteMarkdown"), "history": flag("history"),
          "version": Updater.current,
          "canMakeDefault": true]
     }
@@ -51,7 +68,8 @@ enum Prefs {
         case ("appearance", let v as String) where ["system", "light", "dark"].contains(v): appearance = v
         case ("defaultMode", let v as String) where ["read", "split", "edit"].contains(v): d.set(v, forKey: key)
         case ("editorFontSize", let v as NSNumber) where (10...28).contains(v.intValue): d.set(v.intValue, forKey: key)
-        case ("highlight", let v as Bool), ("spellcheck", let v as Bool), ("checkUpdates", let v as Bool): d.set(v, forKey: key)
+        case ("highlight", let v as Bool), ("spellcheck", let v as Bool), ("checkUpdates", let v as Bool), ("autoUpdate", let v as Bool),
+             ("autoPair", let v as Bool), ("pasteMarkdown", let v as Bool), ("history", let v as Bool): d.set(v, forKey: key)
         case ("imageFolder", let v as String): d.set(v, forKey: key)
         case ("externalEditor", let v as String): if v.isEmpty { d.removeObject(forKey: "EditorApp") } else { d.set(v, forKey: "EditorApp") }
         default: break
@@ -85,8 +103,9 @@ final class MessageProxy: NSObject, WKScriptMessageHandler {
 // MARK: - Document window (url == nil shows the start page)
 
 final class Document: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, NSMenuItemValidation {
-    let url: URL?
-    let root: URL?
+    private(set) var url: URL?
+    private(set) var root: URL?
+    private var backStack: [URL] = [], forwardStack: [URL] = []      // other notes visited in this window
     let untitled: Bool                 // a new document that has not been saved anywhere yet
     private var encoding = String.Encoding.utf8
     let window: NSWindow
@@ -173,7 +192,8 @@ final class Document: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDele
             readable = text != nil
             let md = text ?? "> **MDView:** could not read `\(url.path)`."
             lastContent = md
-            var options: [String: Any] = ["canEdit": readable, "editLayout": Prefs.editLayout, "settings": Prefs.settings]
+            var options: [String: Any] = ["canEdit": readable, "editLayout": Prefs.editLayout, "settings": Prefs.settings,
+                                          "canBack": !backStack.isEmpty, "canForward": !forwardStack.isEmpty]
             if let m = startMode, readable { options["startMode"] = m; startMode = nil }
             webView.loadHTMLString(Template.html(markdown: md, fileURL: url, scrollY: Prefs.scroll(for: url), tocOpen: Prefs.tocOpen, options: options), baseURL: pageURL)
         } else if untitled {
@@ -200,6 +220,62 @@ final class Document: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDele
         webView.evaluateJavaScript("MDV.fileChanged(\(Template.jsString(md)))")
     }
 
+    // MARK: Moving between notes in one window
+
+    /// Shows another file in this window. `record` adds the current file to the back list.
+    func navigate(to newURL: URL, anchor: String? = nil, record: Bool = true) {
+        guard let old = url else { return }
+        if record { backStack.append(old); forwardStack.removeAll() }
+        stopWatching()
+        if let root { Roots.release(root) }
+        url = newURL
+        root = Roots.root(for: newURL)
+        if let root { Roots.allow(root) }
+        pendingAnchor = anchor
+        mode = "read"
+        window.isDocumentEdited = false
+        window.title = newURL.lastPathComponent
+        window.representedURL = newURL
+        load()
+        startWatching()
+    }
+    var canLeave: Bool { url != nil && !isEdited }
+    @objc func goBack(_ sender: Any?) {
+        guard canLeave, let current = url, let target = backStack.popLast() else { return }
+        forwardStack.append(current); navigate(to: target, record: false)
+    }
+    @objc func goForward(_ sender: Any?) {
+        guard canLeave, let current = url, let target = forwardStack.popLast() else { return }
+        backStack.append(current); navigate(to: target, record: false)
+    }
+
+    /// Notes in this vault that link to the current one, found off the main thread.
+    private func findBacklinks() {
+        guard let url, let root else { return }
+        let name = NSRegularExpression.escapedPattern(for: url.deletingPathExtension().lastPathComponent)
+        let file = NSRegularExpression.escapedPattern(for: url.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? url.lastPathComponent)
+        let plainFile = NSRegularExpression.escapedPattern(for: url.lastPathComponent)
+        guard let re = try? NSRegularExpression(pattern: "\\[\\[\\s*(?:[^\\]|#\\n]*/)?\(name)\\s*(?:[#|][^\\]\\n]*)?\\]\\]|\\]\\(\\s*<?[^)\\n]*(?:\(file)|\(plainFile))",
+                                                options: [.caseInsensitive]) else { return }
+        let files = Roots.noteFiles(in: root).filter { $0 != url.path }.prefix(4000)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var found: [[String: String]] = []
+            for path in files {
+                guard let size = (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? Int, size < 2_000_000,
+                      let text = try? String(contentsOfFile: path, encoding: .utf8),
+                      let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)), let r = Range(m.range, in: text) else { continue }
+                let line = text[text.lineRange(for: r)].trimmingCharacters(in: .whitespacesAndNewlines)
+                found.append(["name": ((path as NSString).lastPathComponent as NSString).deletingPathExtension, "path": path, "text": String(line.prefix(160))])
+            }
+            found.sort { ($0["name"] ?? "").localizedCaseInsensitiveCompare($1["name"] ?? "") == .orderedAscending }
+            guard let json = try? JSONSerialization.data(withJSONObject: found) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.url == url else { return }
+                self.webView.evaluateJavaScript("MDV.setBacklinks(\(String(decoding: json, as: UTF8.self)))")
+            }
+        }
+    }
+
     // MARK: Saving
 
     /// Writes the editor's text to the file. Returns nil on success, or the reason it failed.
@@ -209,6 +285,7 @@ final class Document: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDele
             // Same encoding the file was read in; if the text no longer fits it (an emoji in a Latin-1 file), UTF-8.
             var data = text.data(using: encoding)
             if data == nil { encoding = .utf8; data = Data(text.utf8) }
+            if readable, Prefs.flag("history"), lastContent != text { History.keep(lastContent, for: url) }      // what is about to be replaced
             try data!.write(to: url, options: .atomic)
             lastContent = text
             return nil
@@ -382,8 +459,16 @@ final class Document: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDele
     @objc func formatText(_ sender: NSMenuItem) {
         if let name = sender.representedObject as? String { webView.evaluateJavaScript("MDV.format(\(Template.jsString(name)))") }
     }
+    @objc func pageCommand(_ sender: NSMenuItem) {
+        if let name = sender.representedObject as? String { webView.evaluateJavaScript("MDV.command(\(Template.jsString(name)))") }
+    }
     private func perform(action: String) {
         switch action {
+        case "back":           goBack(nil)
+        case "forward":        goForward(nil)
+        case "customCSS":      AppDelegate.shared.openCustomCSS()
+        case "downloadUpdate": Updater.download(manual: true)
+        case "installUpdate":  Updater.installNow()
         case "new":            AppDelegate.shared.newDocument(nil)
         case "open":           AppDelegate.shared.showOpenPanel()
         case "makeDefault":    AppDelegate.shared.setDefaultApp(nil)
@@ -429,16 +514,46 @@ final class Document: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDele
             self.writeHTML(to: out) { ok in if !ok { NSSound.beep() } }
         }
     }
+    private var pdfDone: ((Bool) -> Void)?
+    private var pdfOut: URL?
+    /// Paged PDF through the print system, so it gets real pages, a title header and page numbers (set in the page's print CSS).
     func writePDF(to out: URL, completion: @escaping (Bool) -> Void) {
         exporting = true
-        // The PDF is a capture of the page, so the toolbar and editor are hidden for its duration.
-        webView.evaluateJavaScript("MDV.setExporting(true)") { [weak self] _, _ in
+        webView.evaluateJavaScript("MDV.setExporting(false)") { [weak self] _, _ in     // flushes pending edits into the preview
             guard let self else { return }
-            self.webView.createPDF(configuration: WKPDFConfiguration()) { [weak self] result in
-                self?.webView.evaluateJavaScript("MDV.setExporting(false)")
-                self?.exporting = false
-                if case .success(let data) = result, (try? data.write(to: out)) != nil { completion(true) } else { completion(false) }
-            }
+            let info = NSPrintInfo(dictionary: [.jobDisposition: NSPrintInfo.JobDisposition.save, .jobSavingURL: out])
+            info.horizontalPagination = .fit
+            info.verticalPagination = .automatic
+            info.isHorizontallyCentered = false
+            info.isVerticallyCentered = false
+            info.topMargin = 56; info.bottomMargin = 56; info.leftMargin = 48; info.rightMargin = 48
+            info.dictionary()[NSPrintInfo.AttributeKey.headerAndFooter] = true        // title on top, page number below
+            info.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = out
+            let op = self.webView.printOperation(with: info)
+            op.showsPrintPanel = false
+            op.showsProgressPanel = false
+            op.jobTitle = self.window.title
+            op.view?.frame = NSRect(origin: .zero, size: info.paperSize)
+            self.pdfDone = completion; self.pdfOut = out
+            op.runModal(for: self.window, delegate: self, didRun: #selector(self.pdfFinished(_:success:contextInfo:)), contextInfo: nil)
+        }
+    }
+    @objc private func pdfFinished(_ op: NSPrintOperation, success: Bool, contextInfo: UnsafeMutableRawPointer?) {
+        exporting = false
+        let done = pdfDone; pdfDone = nil
+        let ok = success && pdfOut.map { FileManager.default.fileExists(atPath: $0.path) } == true
+        done?(ok)
+    }
+    /// Writes a file the page built (the Word export): asks where, or uses the --snapshot path.
+    private func saveFile(named name: String, base64: String) {
+        guard let data = Data(base64Encoded: base64) else { NSSound.beep(); return }
+        if let path = snapshotPath { let ok = (try? data.write(to: URL(fileURLWithPath: path))) != nil; print(ok ? "docx written: \(path)" : "docx failed"); exit(ok ? 0 : 1) }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = name
+        panel.directoryURL = url?.deletingLastPathComponent()
+        panel.beginSheetModal(for: window) { r in
+            guard r == .OK, let out = panel.url else { return }
+            if (try? data.write(to: out, options: .atomic)) == nil { NSSound.beep() }
         }
     }
     func writeHTML(to out: URL, completion: @escaping (Bool) -> Void) {
@@ -467,6 +582,14 @@ final class Document: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDele
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         guard let action = item.action else { return true }
         if action == #selector(saveDocument(_:)) { return isEdited || untitled }
+        if action == #selector(goBack(_:)) { return canLeave && !backStack.isEmpty }
+        if action == #selector(goForward(_:)) { return canLeave && !forwardStack.isEmpty }
+        if action == #selector(pageCommand(_:)) {
+            let name = item.representedObject as? String ?? ""
+            if isStart { return false }
+            if untitled, ["history", "quickOpen"].contains(name) { return false }
+            return true
+        }
         if untitled, [#selector(reloadDocument(_:)), #selector(revealInFinder(_:)), #selector(editInEditor(_:)), #selector(copyPath(_:)),
                       #selector(exportPDF(_:)), #selector(exportHTML(_:))].contains(action) { return false }
         let modes: [Selector: String] = [#selector(modeRead(_:)): "read", #selector(modeSplit(_:)): "split", #selector(modeEdit(_:)): "edit"]
@@ -490,7 +613,20 @@ final class Document: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDele
         switch type {
         case "scroll":    if !exporting, let url, let y = body["y"] as? Int { Prefs.setScroll(y, for: url) }
         case "toc":       Prefs.tocOpen = body["open"] as? Bool ?? false
-        case "wikilink":  if let t = body["target"] as? String { openWikilink(t, anchor: body["anchor"] as? String ?? "") }
+        case "wikilink":  if let t = body["target"] as? String { openWikilink(t, anchor: body["anchor"] as? String ?? "", newWindow: body["newWindow"] as? Bool ?? false) }
+        case "copyRich":
+            guard let html = body["html"] as? String else { break }
+            let pb = NSPasteboard.general; pb.clearContents()
+            pb.setString(html, forType: .html); pb.setString(body["text"] as? String ?? "", forType: .string)
+        case "saveFile":  if let n = body["name"] as? String, let d = body["data"] as? String { saveFile(named: n, base64: d) }
+        case "backlinks": findBacklinks()
+        case "history":
+            guard let url, let json = try? JSONSerialization.data(withJSONObject: History.list(for: url)) else { break }
+            webView.evaluateJavaScript("MDV.setHistory(\(String(decoding: json, as: UTF8.self)))")
+        case "historyGet":
+            guard let url, let id = body["id"] as? String else { break }
+            let text = History.text(id, for: url)
+            webView.evaluateJavaScript("MDV.historyText(\(Template.jsString(id)), \(text.map(Template.jsString) ?? "null"))")
         case "copy":      if let t = body["text"] as? String { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(t, forType: .string) }
         case "save":
             guard let text = body["text"] as? String else { break }
@@ -511,10 +647,17 @@ final class Document: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDele
         case "setting":   if let key = body["key"] as? String, let value = body["value"] { Prefs.set(key, value); AppDelegate.shared.settingsChanged() }
         case "image":     saveImage(body)
         case "notes":
-            guard let root, let json = try? JSONSerialization.data(withJSONObject: Roots.noteNames(in: root)) else { break }
+            guard let root else { break }
+            let base = root.standardizedFileURL.path
+            let notes: [[String: String]] = Roots.noteFiles(in: root).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }.prefix(8000).map { path in
+                var dir = (path as NSString).deletingLastPathComponent
+                dir = dir.hasPrefix(base) ? String(dir.dropFirst(base.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/")) : dir
+                return ["name": ((path as NSString).lastPathComponent as NSString).deletingPathExtension, "dir": dir, "path": path]
+            }
+            guard let json = try? JSONSerialization.data(withJSONObject: notes) else { break }
             webView.evaluateJavaScript("MDV.setNotes(\(String(decoding: json, as: UTF8.self)))")
         case "title":     if let url { let t = (body["title"] as? String ?? "").trimmingCharacters(in: .whitespaces); window.title = t.isEmpty ? url.lastPathComponent : t }
-        case "open":      if let p = body["path"] as? String { AppDelegate.shared.open(URL(fileURLWithPath: p)) }
+        case "open":      if let p = body["path"] as? String { AppDelegate.shared.open(URL(fileURLWithPath: p), from: self, newWindow: body["newWindow"] as? Bool ?? false) }
         case "openPanel": AppDelegate.shared.showOpenPanel()
         case "rendered":  lastRenderMs = body["ms"] as? Int ?? -1
         case "error":     if SchemeHandler.debug || snapshotPath != nil { fputs("page error: \(body["message"] as? String ?? "?")\n", stderr) }
@@ -522,9 +665,9 @@ final class Document: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDele
         }
     }
 
-    private func openWikilink(_ target: String, anchor: String) {
+    private func openWikilink(_ target: String, anchor: String, newWindow: Bool) {
         guard let url, let u = Roots.resolveWikilink(target, from: url) else { NSSound.beep(); return }
-        if mdExtensions.contains(u.pathExtension.lowercased()) { AppDelegate.shared.open(u, anchor: anchor.isEmpty ? nil : anchor) }
+        if mdExtensions.contains(u.pathExtension.lowercased()) { AppDelegate.shared.open(u, anchor: anchor.isEmpty ? nil : anchor, from: self, newWindow: newWindow) }
         else { AppDelegate.shared.handle(link: u) }
     }
 
@@ -534,11 +677,11 @@ final class Document: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDele
         guard let target = action.request.url else { decisionHandler(.cancel); return }
         if action.navigationType == .other, target.absoluteString == pageURL.absoluteString { decisionHandler(.allow); return }
         decisionHandler(.cancel)
-        AppDelegate.shared.handle(link: Document.fileLink(from: target))
+        AppDelegate.shared.handle(link: Document.fileLink(from: target), from: self, newWindow: action.modifierFlags.contains(.command))
     }
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let u = action.request.url { AppDelegate.shared.handle(link: Document.fileLink(from: u)) }
+        if let u = action.request.url { AppDelegate.shared.handle(link: Document.fileLink(from: u), from: self, newWindow: true) }
         return nil
     }
 
@@ -565,6 +708,7 @@ final class Document: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDele
                 let out = URL(fileURLWithPath: path)
                 if path.lowercased().hasSuffix(".pdf") { self.writePDF(to: out) { finish($0, "pdf") }; return }
                 if path.lowercased().hasSuffix(".html") { self.writeHTML(to: out) { finish($0, "html") }; return }
+                if path.lowercased().hasSuffix(".docx") { self.webView.evaluateJavaScript("MDV.command('exportDOCX')"); return }      // saveFile finishes the run
                 self.webView.takeSnapshot(with: nil) { image, _ in
                     if let image, let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
                        let png = rep.representation(using: .png, properties: [:]) {
@@ -695,9 +839,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         d?.showSettings(nil)
     }
     @objc func checkForUpdates(_ sender: Any?) { Updater.check(manual: true) }
-    func announceUpdate(_ version: String) { (documents.first { $0.window.isKeyWindow } ?? documents.last)?.announceUpdate(version) }
+    private var frontDocument: Document? { documents.first { $0.window.isKeyWindow } ?? documents.last }
+    func announceUpdate(_ version: String) { frontDocument?.announceUpdate(version) }
+    func announceReady(_ version: String) { frontDocument?.webView.evaluateJavaScript("MDV.updateReady(\(Template.jsString(version)))") }
+    func applicationWillTerminate(_ notification: Notification) { Updater.installOnQuit() }
 
-    func open(_ rawURL: URL, anchor: String? = nil, startMode: String? = nil, replacing: Document? = nil) {
+    /// Creates the user's stylesheet if it is missing and opens it for editing. It applies to new and reloaded windows.
+    func openCustomCSS() {
+        let file = Prefs.customCSS
+        if !FileManager.default.fileExists(atPath: file.path) {
+            try? FileManager.default.createDirectory(at: Prefs.support, withIntermediateDirectories: true)
+            try? "/* Your own styles for the mdview preview and exports. Reload a document (Cmd+R) to apply changes.\n   Example:\n   main { max-width: 900px; font-family: Georgia, serif; }\n*/\n".write(to: file, atomically: true, encoding: .utf8)
+        }
+        edit(file)
+    }
+
+    /// Opens a file. Coming from a link in `from`, it takes over that window (with a back button) unless that window has
+    /// unsaved edits or a new window was asked for.
+    func open(_ rawURL: URL, anchor: String? = nil, startMode: String? = nil, replacing: Document? = nil, from: Document? = nil, newWindow: Bool = false) {
         let url = rawURL.standardizedFileURL.resolvingSymlinksInPath()
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else { NSSound.beep(); return }
@@ -706,8 +865,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let a = anchor { d.scrollTo(anchor: a) }
             activate(); return
         }
-        let d = Document(url: url, anchor: anchor, startMode: startMode)
         if !CommandLine.arguments.contains("--snapshot"), !CommandLine.arguments.contains("--self-test") { NSDocumentController.shared.noteNewRecentDocumentURL(url) }
+        if let from, !newWindow, from.canLeave { from.navigate(to: url, anchor: anchor); from.window.makeKeyAndOrderFront(nil); return }
+        let d = Document(url: url, anchor: anchor, startMode: startMode)
         present(d, replacing: replacing)
     }
 
@@ -721,12 +881,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
     }
 
-    func handle(link: URL) {
+    func handle(link: URL, from: Document? = nil, newWindow: Bool = false) {
         guard link.isFileURL else { NSWorkspace.shared.open(link); return }
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: link.path, isDirectory: &isDir) else { NSSound.beep(); return }
         if !isDir.boolValue && mdExtensions.contains(link.pathExtension.lowercased()) {
-            open(link, anchor: link.fragment(percentEncoded: false)); return
+            open(link, anchor: link.fragment(percentEncoded: false), from: from, newWindow: newWindow); return
         }
         if isRunnable(link) { NSWorkspace.shared.activateFileViewerSelecting([link]) }   // reveal, never launch
         else { NSWorkspace.shared.open(link) }
@@ -846,6 +1006,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         file.addItem(item("New", #selector(newDocument(_:)), "n"))
         file.addItem(item("New Window", #selector(newWindow(_:)), "n", [.command, .shift]))
         file.addItem(item("Open…", #selector(openDocument(_:)), "o"))
+        func page(_ title: String, _ name: String, _ key: String = "", _ mods: NSEvent.ModifierFlags = [.command]) -> NSMenuItem {
+            let i = item(title, #selector(Document.pageCommand(_:)), key, mods); i.representedObject = name; return i
+        }
+        file.addItem(page("Quick Open…", "quickOpen", "t"))
         let recent = NSMenu(title: "Open Recent"); recent.delegate = self; recentMenu = recent
         let recentItem = NSMenuItem(title: "Open Recent", action: nil, keyEquivalent: ""); recentItem.submenu = recent
         file.addItem(recentItem)
@@ -860,6 +1024,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         file.addItem(.separator())
         file.addItem(item("Export as HTML…", #selector(Document.exportHTML(_:)), "e", [.command, .shift]))
         file.addItem(item("Export as PDF…", #selector(Document.exportPDF(_:)), "p", [.command, .shift]))
+        file.addItem(page("Export as Word…", "exportDOCX"))
+        file.addItem(page("Version History…", "history"))
         file.addItem(item("Print…", #selector(Document.printDocument(_:)), "p"))
         let fileItem = NSMenuItem(); fileItem.submenu = file; main.addItem(fileItem)
 
@@ -869,6 +1035,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         editMenu.addItem(.separator())
         editMenu.addItem(item("Cut", #selector(NSText.cut(_:)), "x"))
         editMenu.addItem(item("Copy", #selector(NSText.copy(_:)), "c"))
+        editMenu.addItem(page("Copy as Rich Text", "copyRich", "c", [.command, .option, .shift]))
+        editMenu.addItem(page("Copy as HTML", "copyHTML"))
         editMenu.addItem(item("Paste", #selector(NSText.paste(_:)), "v"))
         editMenu.addItem(item("Select All", #selector(NSText.selectAll(_:)), "a"))
         editMenu.addItem(.separator())
@@ -897,6 +1065,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         view.addItem(item("Split", #selector(Document.modeSplit(_:)), "2"))
         view.addItem(item("Edit", #selector(Document.modeEdit(_:)), "3"))
         view.addItem(item("Toggle Editing", #selector(Document.toggleEditing(_:)), "e"))
+        view.addItem(.separator())
+        view.addItem(item("Back", #selector(Document.goBack(_:)), "["))
+        view.addItem(item("Forward", #selector(Document.goForward(_:)), "]"))
         view.addItem(.separator())
         view.addItem(item("Toggle Outline", #selector(Document.toggleOutline(_:)), "o", [.command, .shift]))
         view.addItem(.separator())
@@ -927,44 +1098,190 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
-// MARK: - Update check
+// MARK: - Version history
 
-/// Asks GitHub for the latest release at most once a day (Settings can turn this off) and tells the front window when
-/// there is a newer one. The request carries nothing but the app's name and version.
+/// Earlier saved versions of each file, kept locally under Application Support (never synced or sent anywhere).
+enum History {
+    static let keepCount = 30
+    static func folder(for url: URL) -> URL {
+        let digest = SHA256.hash(data: Data(url.path.utf8)).prefix(10).map { String(format: "%02x", $0) }.joined()
+        return Prefs.support.appendingPathComponent("history/\(digest)", isDirectory: true)
+    }
+    private static func files(for url: URL) -> [URL] {
+        ((try? FileManager.default.contentsOfDirectory(at: folder(for: url), includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == "md" }.sorted { $0.lastPathComponent > $1.lastPathComponent }      // newest first
+    }
+    static func keep(_ text: String, for url: URL) {
+        guard !text.isEmpty else { return }
+        let dir = folder(for: url), existing = files(for: url)
+        if let newest = existing.first, (try? String(contentsOf: newest, encoding: .utf8)) == text { return }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? url.path.write(to: dir.appendingPathComponent("source.txt"), atomically: true, encoding: .utf8)
+        try? text.write(to: dir.appendingPathComponent("\(Int(Date().timeIntervalSince1970 * 1000)).md"), atomically: true, encoding: .utf8)
+        for old in files(for: url).dropFirst(keepCount) { try? FileManager.default.removeItem(at: old) }
+    }
+    static func list(for url: URL) -> [[String: Any]] {
+        files(for: url).map { f in
+            ["id": f.lastPathComponent, "time": Double(f.deletingPathExtension().lastPathComponent) ?? 0,
+             "size": ((try? String(contentsOf: f, encoding: .utf8)) ?? "").count]
+        }
+    }
+    static func text(_ id: String, for url: URL) -> String? {
+        guard !id.contains("/"), id.hasSuffix(".md") else { return nil }
+        return try? String(contentsOf: folder(for: url).appendingPathComponent(id), encoding: .utf8)
+    }
+}
+
+// MARK: - Updates
+
+/// Asks GitHub for the latest release at most once a day (Settings can turn this off). With automatic updates on, the new
+/// version is downloaded, checked against the release's SHA256SUMS, and swapped in when the app quits.
+/// Requests carry nothing but the app's name and version.
 enum Updater {
     static let api = URL(string: "https://api.github.com/repos/PoggyBobby/mdview/releases/latest")!
     static let page = URL(string: "https://github.com/PoggyBobby/mdview/releases/latest")!
+    static let asset = "MDView-macos.zip"
     static var available: String?
+    private static var assets: [String: URL] = [:]
+    private static var staged: URL?                 // a verified MDView.app waiting to be swapped in
+    private static var relaunch = false
+    private static var busy = false
     static var current: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0" }
+    private static let env = ProcessInfo.processInfo.environment
+    /// Tests point this at a local file shaped like the GitHub answer.
+    private static var feed: URL { env["MDVIEW_UPDATE_FEED"].flatMap(URL.init(string:)) ?? api }
+    private static var testing: Bool { env["MDVIEW_UPDATE_TEST"] != nil }
+    private static let session = URLSession(configuration: .ephemeral)
 
     static func isNewer(_ a: String, than b: String) -> Bool { a.compare(b, options: .numeric) == .orderedDescending }
 
+    /// True when this copy of the app can replace itself: a real .app bundle in a folder we may write to.
+    static var canInstall: Bool {
+        let bundle = Bundle.main.bundleURL
+        return bundle.pathExtension == "app" && FileManager.default.isWritableFile(atPath: bundle.deletingLastPathComponent().path)
+            && FileManager.default.isWritableFile(atPath: bundle.path)
+    }
+
+    private static func request(_ url: URL) -> URLRequest {
+        var r = URLRequest(url: url, timeoutInterval: 60)
+        r.setValue("mdview/\(current)", forHTTPHeaderField: "User-Agent")
+        return r
+    }
+    private static func log(_ s: String) { if SchemeHandler.debug || testing { fputs("update: \(s)\n", stderr) } }
+
     static func check(manual: Bool) {
         let now = Date().timeIntervalSince1970
-        if !manual {
+        if !manual && env["MDVIEW_UPDATE_FEED"] == nil {
             guard Prefs.checkUpdates, now - Prefs.d.double(forKey: "lastUpdateCheck") > 86_400 else { return }
         }
         Prefs.d.set(now, forKey: "lastUpdateCheck")
-        var request = URLRequest(url: api, timeoutInterval: 15)
-        request.setValue("mdview/\(current)", forHTTPHeaderField: "User-Agent")
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        URLSession(configuration: .ephemeral).dataTask(with: request) { data, _, error in
-            let tag = (data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any])?["tag_name"] as? String
-            DispatchQueue.main.async { finish(latest: tag.map { $0.hasPrefix("v") ? String($0.dropFirst()) : $0 }, manual: manual, error: error) }
+        var req = request(feed); req.timeoutInterval = 15
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        session.dataTask(with: req) { data, _, error in
+            let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+            let tag = json?["tag_name"] as? String
+            var found: [String: URL] = [:]
+            for a in json?["assets"] as? [[String: Any]] ?? [] {
+                if let n = a["name"] as? String, let u = (a["browser_download_url"] as? String).flatMap(URL.init(string:)) { found[n] = u }
+            }
+            DispatchQueue.main.async { checked(latest: tag.map { $0.hasPrefix("v") ? String($0.dropFirst()) : $0 }, assets: found, manual: manual, error: error) }
         }.resume()
     }
 
-    private static func finish(latest: String?, manual: Bool, error: Error?) {
-        if SchemeHandler.debug { fputs("update check: latest \(latest ?? "unknown"), running \(current)\n", stderr) }
-        if let latest, isNewer(latest, than: current) {
-            available = latest
-            if manual || latest != Prefs.d.string(forKey: "skippedVersion") { AppDelegate.shared.announceUpdate(latest) }
-        } else if manual {
-            let a = NSAlert()
-            a.messageText = latest == nil ? "Could not check for updates." : "mdview \(current) is the latest version."
-            a.informativeText = latest == nil ? (error?.localizedDescription ?? "GitHub did not answer.") : ""
-            a.runModal()
+    private static func checked(latest: String?, assets found: [String: URL], manual: Bool, error: Error?) {
+        log("latest \(latest ?? "unknown"), running \(current)")
+        guard let latest, isNewer(latest, than: current) else {
+            if manual {
+                let a = NSAlert()
+                a.messageText = latest == nil ? "Could not check for updates." : "mdview \(current) is the latest version."
+                a.informativeText = latest == nil ? (error?.localizedDescription ?? "GitHub did not answer.") : ""
+                a.runModal()
+            }
+            if testing { exit(3) }
+            return
         }
+        available = latest; assets = found
+        if (Prefs.flag("autoUpdate") || testing) && canInstall { download(manual: false) }
+        else if manual || latest != Prefs.d.string(forKey: "skippedVersion") { AppDelegate.shared.announceUpdate(latest) }
+    }
+
+    /// Downloads the new app, checks it, and leaves it ready to swap in.
+    static func download(manual: Bool) {
+        guard let version = available, !busy else { return }
+        guard canInstall, let zipURL = assets[asset], let sumsURL = assets["SHA256SUMS"] else { NSWorkspace.shared.open(page); return }
+        if staged != nil { AppDelegate.shared.announceReady(version); return }
+        busy = true
+        let fail: (String) -> Void = { why in
+            DispatchQueue.main.async {
+                busy = false; log("failed: \(why)")
+                if testing { exit(4) }
+                if manual { let a = NSAlert(); a.messageText = "The update could not be installed."; a.informativeText = why; a.runModal() }
+            }
+        }
+        session.dataTask(with: request(sumsURL)) { sumsData, _, _ in
+            guard let sums = sumsData.flatMap({ String(data: $0, encoding: .utf8) }) else { fail("the checksum list could not be downloaded"); return }
+            session.dataTask(with: request(zipURL)) { zip, _, _ in
+                guard let zip, !zip.isEmpty else { fail("the download did not complete"); return }
+                let digest = SHA256.hash(data: zip).map { String(format: "%02x", $0) }.joined()
+                let listed = sums.split(whereSeparator: \.isNewline).contains { line in
+                    let parts = line.split(separator: " ", omittingEmptySubsequences: true)
+                    return parts.count == 2 && parts[0].lowercased() == digest && parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "*")) == asset
+                }
+                guard listed else { fail("the download does not match the release checksum"); return }
+                let dir = Prefs.support.appendingPathComponent("update/\(version)", isDirectory: true)
+                try? FileManager.default.removeItem(at: dir)
+                do {
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    try zip.write(to: dir.appendingPathComponent(asset))
+                } catch { fail(error.localizedDescription); return }
+                guard run("/usr/bin/ditto", ["-x", "-k", dir.appendingPathComponent(asset).path, dir.path]) else { fail("the download could not be unpacked"); return }
+                let app = dir.appendingPathComponent("MDView.app")
+                let info = NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
+                guard info?["CFBundleIdentifier"] as? String == Bundle.main.bundleIdentifier, info?["CFBundleShortVersionString"] as? String == version,
+                      run("/usr/bin/codesign", ["--verify", "--deep", app.path]) else { fail("the downloaded app did not pass verification"); return }
+                DispatchQueue.main.async {
+                    busy = false; staged = app
+                    log("staged \(version)")
+                    if testing { NSApp.terminate(nil) } else { AppDelegate.shared.announceReady(version) }
+                }
+            }.resume()
+        }.resume()
+    }
+
+    private static func run(_ tool: String, _ args: [String]) -> Bool {
+        let p = Process(); p.executableURL = URL(fileURLWithPath: tool); p.arguments = args
+        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return false }
+        p.waitUntilExit()
+        return p.terminationStatus == 0
+    }
+
+    /// "Restart to update": quit (unsaved documents still ask first), swap, and open the new version.
+    static func installNow() {
+        guard staged != nil else { download(manual: true); return }
+        relaunch = true
+        NSApp.terminate(nil)
+    }
+
+    /// Called as the app quits. A small detached script waits for this process to end, swaps the app, and re-registers it.
+    static func installOnQuit() {
+        guard let staged, canInstall else { return }
+        let dest = Bundle.main.bundleURL.path
+        let script = """
+        while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
+        old="$3.previous"; rm -rf "$old"
+        if mv "$3" "$old"; then
+          if /usr/bin/ditto "$2" "$3"; then rm -rf "$old"; else rm -rf "$3"; mv "$old" "$3"; fi
+        fi
+        /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$3" >/dev/null 2>&1
+        /usr/bin/pluginkit -a "$3/Contents/PlugIns/MDViewQuickLook.appex" >/dev/null 2>&1
+        rm -rf "$(dirname "$2")"
+        if [ "$4" = 1 ]; then /usr/bin/open "$3"; fi
+        """
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", "(\(script)\n) >/dev/null 2>&1 &", "mdview-update", String(ProcessInfo.processInfo.processIdentifier), staged.path, dest, relaunch ? "1" : "0"]
+        try? p.run()
     }
 }
 
@@ -1012,6 +1329,8 @@ if cli.contains("--set-default") {
 if cli.contains("--which") {
     print(NSWorkspace.shared.urlForApplication(toOpen: markdownType)?.path ?? "none"); exit(0)
 }
+
+Template.userCSS = { (try? String(contentsOf: Prefs.customCSS, encoding: .utf8)) ?? "" }
 
 let app = NSApplication.shared
 let delegate = AppDelegate()

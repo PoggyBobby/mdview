@@ -21,6 +21,10 @@ import uuid
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
+import hashlib
+import tarfile
+import tempfile
+
 import gi
 gi.require_version('Gtk', '3.0')
 gi.require_version('Gdk', '3.0')
@@ -40,7 +44,22 @@ SCHEME = 'mdview'
 MD_EXT = {'.md', '.markdown', '.mdown', '.mkd', '.mkdn', '.mdwn', '.mdtxt', '.mdtext'}
 MARKERS = ('.obsidian', '.git', '.mdview-root')
 DEBUG = bool(os.environ.get('MDVIEW_DEBUG'))
-CONFIG_DIR = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'mdview'
+TESTING = '--snapshot' in sys.argv or '--self-test' in sys.argv
+if TESTING:        # test runs get their own settings and support folder, so they never touch the user's
+    CONFIG_DIR = Path(tempfile.mkdtemp(prefix='mdview-tests-'))
+    DATA_DIR = CONFIG_DIR / 'data'
+else:
+    CONFIG_DIR = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'mdview'
+    DATA_DIR = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'mdview-data'
+CUSTOM_CSS = CONFIG_DIR / 'custom.css'
+
+
+def user_css():
+    """The user's own stylesheet for the preview and exports."""
+    try:
+        return CUSTOM_CSS.read_text(encoding='utf-8').replace('</', '<\\/')
+    except OSError:
+        return ''
 
 
 # ---------------------------------------------------------------- resources
@@ -104,6 +123,7 @@ def page_html(markdown, path, scroll=0, toc_open=False, recents=None, options=No
     html = html.replace('@@TITLE@@', escape_html(Path(path).name if path else APP_NAME))
     html = html.replace('@@BODYCLASS@@', ' '.join(classes))
     html = html.replace('@@SCROLL@@', str(int(scroll)))
+    html = html.replace('@@USERCSS@@', user_css())
     html = html.replace('@@EXTRA@@', extra)
     return html.replace('@@MD@@', js_string(markdown) if markdown is not None else 'null')
 
@@ -273,7 +293,8 @@ class Prefs:
         return {'appearance': g('appearance', 'system'), 'defaultMode': g('defaultMode', 'read'),
                 'editorFontSize': g('editorFontSize', 14), 'highlight': g('highlight', True), 'spellcheck': g('spellcheck', True),
                 'imageFolder': g('imageFolder', ''), 'externalEditor': g('editor', '') or '',
-                'checkUpdates': g('checkUpdates', True), 'version': VERSION, 'canMakeDefault': True}
+                'checkUpdates': g('checkUpdates', True), 'autoUpdate': g('autoUpdate', True), 'autoPair': g('autoPair', True),
+                'pasteMarkdown': g('pasteMarkdown', True), 'history': g('history', True), 'version': VERSION, 'canMakeDefault': True}
 
     @classmethod
     def set_setting(cls, key, value):
@@ -281,7 +302,7 @@ class Prefs:
         ok = ((key == 'appearance' and value in ('system', 'light', 'dark')) or
               (key == 'defaultMode' and value in ('read', 'split', 'edit')) or
               (key == 'editorFontSize' and isinstance(value, (int, float)) and 10 <= value <= 28) or
-              (key in ('highlight', 'spellcheck', 'checkUpdates') and isinstance(value, bool)) or
+              (key in ('highlight', 'spellcheck', 'checkUpdates', 'autoUpdate', 'autoPair', 'pasteMarkdown', 'history') and isinstance(value, bool)) or
               (key in ('imageFolder', 'externalEditor') and isinstance(value, str)))
         if ok:
             cls.set('editor' if key == 'externalEditor' else key, int(value) if key == 'editorFontSize' else value)
@@ -298,6 +319,60 @@ class Prefs:
             for k in sorted(s, key=lambda k: s[k][1])[:len(s) - 300]:
                 del s[k]
         cls.save()
+
+
+# ---------------------------------------------------------------- version history
+
+class History:
+    """Earlier saved versions of each file, kept locally under the data folder (never synced or sent anywhere)."""
+    KEEP = 30
+
+    @staticmethod
+    def folder(path):
+        return DATA_DIR / 'history' / hashlib.sha256(str(path).encode()).hexdigest()[:20]
+
+    @classmethod
+    def files(cls, path):
+        try:
+            return sorted((f for f in cls.folder(path).iterdir() if f.suffix == '.md'), key=lambda f: f.name, reverse=True)
+        except OSError:
+            return []
+
+    @classmethod
+    def keep(cls, text, path):
+        if not text:
+            return
+        try:
+            existing = cls.files(path)
+            if existing and existing[0].read_text(encoding='utf-8') == text:
+                return
+            d = cls.folder(path)
+            d.mkdir(parents=True, exist_ok=True)
+            (d / 'source.txt').write_text(str(path), encoding='utf-8')
+            (d / f'{int(time.time() * 1000)}.md').write_text(text, encoding='utf-8')
+            for old in cls.files(path)[cls.KEEP:]:
+                old.unlink()
+        except OSError:
+            pass
+
+    @classmethod
+    def list(cls, path):
+        out = []
+        for f in cls.files(path):
+            try:
+                out.append({'id': f.name, 'time': int(f.stem), 'size': len(f.read_text(encoding='utf-8'))})
+            except (OSError, ValueError):
+                pass
+        return out
+
+    @classmethod
+    def text(cls, ident, path):
+        if '/' in ident or not ident.endswith('.md'):
+            return None
+        try:
+            return (cls.folder(path) / ident).read_text(encoding='utf-8')
+        except OSError:
+            return None
 
 
 # ---------------------------------------------------------------- html export
@@ -353,6 +428,8 @@ def standalone_html(title, body, math, path):
     if math:
         head += f'<style>{katex_css_inlined()}</style>'
     head += f'<style>{PAGE_CSS}</style>'
+    if user_css():
+        head += f'<style>{user_css()}</style>'
     return (f'<!doctype html>\n<html lang="en">\n<head>{head}</head>\n<body>\n<main id="content">\n'
             f'{inline_images(body, path)}\n</main>\n</body>\n</html>\n')
 
@@ -401,6 +478,8 @@ class DocumentWindow(Gtk.ApplicationWindow):
         self.dirty = False
         self.untitled = bool(untitled) and not path      # a new document that has not been saved anywhere yet
         self.encoding = 'utf-8'
+        self.back_stack, self.forward_stack = [], []     # other notes visited in this window
+        self.monitor = None
         self.mode = 'read'
         self.readable = True
         self.start_mode = start_mode
@@ -446,6 +525,9 @@ class DocumentWindow(Gtk.ApplicationWindow):
                          ('save', lambda *a: self.js('MDV.save()')), ('toggle-edit', lambda *a: self.js('MDV.toggleEdit()')),
                          ('mode-read', lambda *a: self.js("MDV.setMode('read')")), ('mode-split', lambda *a: self.js("MDV.setMode('split')")),
                          ('mode-edit', lambda *a: self.js("MDV.setMode('edit')")), ('settings', lambda *a: self.js('MDV.openSettings()')),
+                         ('quick-open', lambda *a: self.js("MDV.command('quickOpen')")), ('back', lambda *a: self.go_back()),
+                         ('forward', lambda *a: self.go_forward()), ('export-docx', lambda *a: self.js("MDV.command('exportDOCX')")),
+                         ('history', lambda *a: self.js("MDV.command('history')")), ('copy-rich', lambda *a: self.js("MDV.command('copyRich')")),
                          ('export-html', lambda *a: self.export_html()), ('export-pdf', lambda *a: self.export_pdf()),
                          ('print', lambda *a: self.print_doc()), ('reveal', lambda *a: self.reveal())]:
             action = Gio.SimpleAction.new(name, None)
@@ -456,8 +538,7 @@ class DocumentWindow(Gtk.ApplicationWindow):
         self.connect('size-allocate', self.on_size)
         self.load()
         if self.path:
-            self.monitor = Gio.File.new_for_path(str(self.path)).monitor_file(Gio.FileMonitorFlags.NONE, None)
-            self.monitor.connect('changed', self.on_file_changed)
+            self.watch()
         self.show_all()
 
     # ----- loading
@@ -483,7 +564,8 @@ class DocumentWindow(Gtk.ApplicationWindow):
             if md is None:
                 md = f'> **MDView:** could not read `{self.path}`.'
             self.last_content = md
-            options = {'canEdit': self.readable, 'editLayout': Prefs.get('editLayout', 'split'), 'settings': Prefs.settings()}
+            options = {'canEdit': self.readable, 'editLayout': Prefs.get('editLayout', 'split'), 'settings': Prefs.settings(),
+                       'canBack': bool(self.back_stack), 'canForward': bool(self.forward_stack)}
             if self.start_mode and self.readable:
                 options['startMode'] = self.start_mode
                 self.start_mode = None
@@ -513,10 +595,97 @@ class DocumentWindow(Gtk.ApplicationWindow):
         if self.loaded:
             self.js('MDV.fileChanged(' + js_string(md) + ')')
 
+    # ----- moving between notes in one window
+    def watch(self):
+        if self.monitor:
+            self.monitor.cancel()
+        self.monitor = Gio.File.new_for_path(str(self.path)).monitor_file(Gio.FileMonitorFlags.NONE, None)
+        self.monitor.connect('changed', self.on_file_changed)
+
+    @property
+    def can_leave(self):
+        return self.path is not None and not self.dirty
+
+    def navigate(self, path, anchor=None, record=True):
+        """Show another file in this window. `record` adds the current file to the back list."""
+        if record:
+            self.back_stack.append(self.path)
+            self.forward_stack.clear()
+        if self.root:
+            Roots.release(self.root)
+        self.path = Path(path).resolve()
+        self.root = Roots.root_for(self.path)
+        Roots.allow(self.root)
+        self.anchor = anchor
+        self.mode = 'read'
+        self.dirty = False
+        self.doc_title = self.path.name
+        self.update_title()
+        self.header.set_subtitle(str(self.path.parent).replace(str(Path.home()), '~'))
+        self.load()
+        self.watch()
+
+    def go_back(self):
+        if self.can_leave and self.back_stack:
+            self.forward_stack.append(self.path)
+            self.navigate(self.back_stack.pop(), record=False)
+
+    def go_forward(self):
+        if self.can_leave and self.forward_stack:
+            self.back_stack.append(self.path)
+            self.navigate(self.forward_stack.pop(), record=False)
+
+    def find_backlinks(self):
+        """Notes in this vault that link to the current one, found off the main thread."""
+        path, root = self.path, self.root
+        if not path or not root:
+            return
+        name, file = re.escape(path.stem), re.escape(path.name)
+        pattern = re.compile(r'\[\[\s*(?:[^\]|#\n]*/)?' + name + r'\s*(?:[#|][^\]\n]*)?\]\]|\]\(\s*<?[^)\n]*(?:' + re.escape(quote(path.name)) + '|' + file + ')', re.I)
+        files = [p for p in Roots.note_files(root) if Path(p) != path][:4000]
+
+        def work():
+            found = []
+            for p in files:
+                try:
+                    if os.path.getsize(p) > 2_000_000:
+                        continue
+                    text = Path(p).read_text(encoding='utf-8')
+                except (OSError, UnicodeDecodeError):
+                    continue
+                m = pattern.search(text)
+                if m:
+                    start = text.rfind('\n', 0, m.start()) + 1
+                    end = text.find('\n', m.end())
+                    found.append({'name': Path(p).stem, 'path': p, 'text': text[start:end if end >= 0 else len(text)].strip()[:160]})
+            found.sort(key=lambda f: f['name'].lower())
+            GLib.idle_add(lambda: (self.path == path and self.js('MDV.setBacklinks(' + json.dumps(found).replace('</', '<\\/') + ')')) and False)
+        threading.Thread(target=work, daemon=True).start()
+
+    def save_file(self, name, b64):
+        """Write a file the page built (the Word export): ask where, or use the --snapshot path."""
+        import base64
+        try:
+            data = base64.b64decode(b64)
+        except Exception:
+            return
+        if self.snapshot_path:
+            Path(self.snapshot_path).write_bytes(data)
+            print('docx written:', self.snapshot_path, flush=True)
+            os._exit(0)
+        out = self._save_dialog('Export', name, 'All files', '*')
+        if out:
+            try:
+                Path(out).write_bytes(data)
+            except OSError as e:
+                self.show_error('The file could not be saved.', e.strerror or str(e))
+
     # ----- saving
     def write(self, text):
         """Write the editor's text to the file. Returns None on success, or the reason it failed."""
         tmp = self.path.with_name('.' + self.path.name + '.mdview-tmp')
+        if self.readable and Prefs.get('history', True) and self.last_content != text:
+            History.keep(self.last_content, self.path)      # what is about to be replaced
         try:        # same encoding the file was read in; if the text no longer fits it, UTF-8
             data = text.encode(self.encoding)
         except UnicodeEncodeError:
@@ -695,12 +864,13 @@ class DocumentWindow(Gtk.ApplicationWindow):
                 decision.use()
                 return True
             decision.ignore()
-            self.app.handle_link(uri, self)
+            new_window = dtype == WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION or bool(action.get_modifiers() & Gdk.ModifierType.CONTROL_MASK)
+            self.app.handle_link(uri, self, new_window)
             return True
         return False
 
     def on_create(self, webview, action):
-        self.app.handle_link(action.get_request().get_uri(), self)
+        self.app.handle_link(action.get_request().get_uri(), self, True)
         return None
 
     def on_load_changed(self, webview, event):
@@ -737,7 +907,7 @@ class DocumentWindow(Gtk.ApplicationWindow):
             if target is None:
                 Gdk.beep()
             elif target.suffix.lower() in MD_EXT:
-                self.app.open_path(target, body.get('anchor') or None)
+                self.app.open_path(target, body.get('anchor') or None, source=self, new_window=bool(body.get('newWindow')))
             else:
                 self.app.handle_link(target.as_uri(), self)
         elif t == 'copy':
@@ -755,8 +925,12 @@ class DocumentWindow(Gtk.ApplicationWindow):
         elif t == 'image':
             self.save_image(body)
         elif t == 'notes' and self.root:
-            names = sorted({Path(p).stem for p in Roots.note_files(self.root)}, key=str.lower)[:5000]
-            self.js('MDV.setNotes(' + json.dumps(names).replace('</', '<\\/') + ')')
+            notes = []
+            for p in sorted(Roots.note_files(self.root), key=str.lower)[:8000]:
+                d = os.path.dirname(p)
+                rel = os.path.relpath(d, self.root) if d != str(self.root) else ''
+                notes.append({'name': Path(p).stem, 'dir': rel, 'path': p})
+            self.js('MDV.setNotes(' + json.dumps(notes).replace('</', '<\\/') + ')')
         elif t == 'save' and self.path and isinstance(body.get('text'), str):
             failure = self.write(body['text'])
             self.js('MDV.saved(' + ('true' if failure is None else 'false') + ', ' + js_string(failure or '') + ')')
@@ -771,7 +945,19 @@ class DocumentWindow(Gtk.ApplicationWindow):
             self.doc_title = (body.get('title') or '').strip() or self.path.name
             self.update_title()
         elif t == 'open':
-            self.app.open_path(body.get('path', ''))
+            self.app.open_path(body.get('path', ''), source=self, new_window=bool(body.get('newWindow')))
+        elif t == 'copyRich':       # the page could not reach the clipboard itself; plain text is the fallback here
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(body.get('text', ''), -1)
+        elif t == 'saveFile':
+            self.save_file(str(body.get('name') or 'export'), body.get('data') or '')
+        elif t == 'backlinks':
+            self.find_backlinks()
+        elif t == 'history' and self.path:
+            self.js('MDV.setHistory(' + json.dumps(History.list(self.path)) + ')')
+        elif t == 'historyGet' and self.path:
+            ident = str(body.get('id') or '')
+            text = History.text(ident, self.path)
+            self.js('MDV.historyText(' + js_string(ident) + ', ' + (js_string(text) if text is not None else 'null') + ')')
         elif t == 'openPanel':
             self.app.open_dialog(self)
         elif t == 'rendered':
@@ -784,6 +970,8 @@ class DocumentWindow(Gtk.ApplicationWindow):
                    'makeDefault': self.app.make_default, 'checkUpdates': lambda: self.app.check_updates(manual=True),
                    'openRelease': lambda: Gio.AppInfo.launch_default_for_uri(RELEASES_PAGE, None),
                    'skipUpdate': lambda: Prefs.set('skippedVersion', self.app.available_update),
+                   'back': self.go_back, 'forward': self.go_forward, 'customCSS': self.app.open_custom_css,
+                   'downloadUpdate': lambda: self.app.download_update(manual=True), 'installUpdate': self.app.install_now,
                    'exportHTML': self.export_html, 'exportPDF': self.export_pdf, 'print': self.print_doc,
                    'externalEditor': self.edit, 'reveal': self.reveal,
                    'copyPath': lambda: self.path and Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(str(self.path), -1)}
@@ -890,6 +1078,8 @@ class DocumentWindow(Gtk.ApplicationWindow):
             self.write_pdf(out, lambda ok: finish(ok, 'pdf'))
         elif low.endswith('.html'):
             self.write_html(out, lambda ok: finish(ok, 'html'))
+        elif low.endswith('.docx'):
+            self.js("MDV.command('exportDOCX')")        # save_file finishes the run
         else:
             def cb(webview, res, _):
                 try:
@@ -937,6 +1127,8 @@ class App(Gtk.Application):
                              'win.outline': ['<Primary><Shift>o'], 'win.reload': ['<Primary>r', 'F5'], 'win.external-editor': ['<Primary><Alt>e'],
                              'win.save': ['<Primary>s'], 'win.toggle-edit': ['<Primary>e'], 'win.mode-read': ['<Primary>1'],
                              'win.mode-split': ['<Primary>2'], 'win.mode-edit': ['<Primary>3'], 'win.settings': ['<Primary>comma'],
+                             'win.quick-open': ['<Primary>t'], 'win.back': ['<Primary>bracketleft', '<Alt>Left'],
+                             'win.forward': ['<Primary>bracketright', '<Alt>Right'], 'win.copy-rich': ['<Primary><Alt><Shift>c'],
                              'win.export-html': ['<Primary><Shift>e'], 'win.export-pdf': ['<Primary><Shift>p'],
                              'win.print': ['<Primary>p'], 'win.reveal': ['<Primary><Alt>r']}.items():
             self.set_accels_for_action(action, keys)
@@ -944,7 +1136,7 @@ class App(Gtk.Application):
     def menu_model(self):
         menu = Gio.Menu()
         s1 = Gio.Menu()
-        s1.append('New', 'app.new'); s1.append('Open…', 'app.open'); s1.append('New Window', 'app.new-window')
+        s1.append('New', 'app.new'); s1.append('Open…', 'app.open'); s1.append('Quick Open…', 'win.quick-open'); s1.append('New Window', 'app.new-window')
         s1.append('Save', 'win.save'); s1.append('Reload', 'win.reload')
         s1.append('Open in External Editor', 'win.external-editor'); s1.append('Show in Files', 'win.reveal')
         menu.append_section(None, s1)
@@ -960,7 +1152,8 @@ class App(Gtk.Application):
             s3.append(label, f'app.appearance::{key}')
         menu.append_submenu('Appearance', s3)
         s4 = Gio.Menu()
-        s4.append('Export as HTML…', 'win.export-html'); s4.append('Export as PDF…', 'win.export-pdf'); s4.append('Print…', 'win.print')
+        s4.append('Export as HTML…', 'win.export-html'); s4.append('Export as PDF…', 'win.export-pdf'); s4.append('Export as Word…', 'win.export-docx');
+        s4.append('Copy as Rich Text', 'win.copy-rich'); s4.append('Version History…', 'win.history'); s4.append('Print…', 'win.print')
         menu.append_section(None, s4)
         s5 = Gio.Menu(); s5.append('Settings…', 'win.settings'); s5.append('Quit', 'app.quit')
         menu.append_section(None, s5)
@@ -982,51 +1175,202 @@ class App(Gtk.Application):
         for mime in ('text/markdown', 'text/x-markdown'):
             subprocess.run(['xdg-mime', 'default', DESKTOP_ID, mime], check=False)
 
-    # ----- update check
+    def open_custom_css(self):
+        """Create the user's stylesheet if it is missing and open it for editing. It applies to new and reloaded windows."""
+        if not CUSTOM_CSS.exists():
+            try:
+                CUSTOM_CSS.parent.mkdir(parents=True, exist_ok=True)
+                CUSTOM_CSS.write_text('/* Your own styles for the mdview preview and exports. Reload a document (Ctrl+R) to apply changes.\n'
+                                      '   Example:\n   main { max-width: 900px; font-family: Georgia, serif; }\n*/\n', encoding='utf-8')
+            except OSError:
+                return
+        self.edit(CUSTOM_CSS)
+
+    # ----- updates
+    # Asks GitHub for the latest release at most once a day (Settings can turn this off). With automatic updates on, the
+    # new version is downloaded, checked against the release's SHA256SUMS, and swapped in when the app quits.
+    # Requests carry nothing but the app's name and version.
+    ASSET = 'mdview-linux.tar.gz'
     available_update = None
+    update_assets = {}
+    staged_update = None
+    relaunch = False
+    update_busy = False
+    update_testing = bool(os.environ.get('MDVIEW_UPDATE_TEST'))
+
+    @staticmethod
+    def lib_dir():
+        return RES.parent
+
+    def can_install(self):
+        """True for an install this user owns (the installer's ~/.local layout), not a package or a git checkout."""
+        lib = self.lib_dir()
+        return ((lib / 'linux' / 'mdview.py').is_file() and (lib / 'VERSION').is_file() and not (lib / '.git').exists()
+                and os.access(lib, os.W_OK) and os.access(lib / 'Resources', os.W_OK))
+
+    def update_log(self, *what):
+        if DEBUG or self.update_testing:
+            print('update:', *what, file=sys.stderr, flush=True)
+
+    @staticmethod
+    def fetch(url, timeout=60):
+        import urllib.request
+        req = urllib.request.Request(url, headers={'User-Agent': f'mdview/{VERSION}', 'Accept': 'application/vnd.github+json'})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read()
+
+    def front_document(self):
+        docs = self.documents()
+        active = self.get_active_window()
+        return active if isinstance(active, DocumentWindow) else (docs[0] if docs else None)
 
     def check_updates(self, manual=False):
-        """Ask GitHub for the latest release, at most once a day unless asked to. Sends only the app name and version."""
         if not VERSION:
             return
+        feed = os.environ.get('MDVIEW_UPDATE_FEED')
         now = time.time()
-        if not manual and (not Prefs.get('checkUpdates', True) or now - float(Prefs.get('lastUpdateCheck', 0)) < 86400):
+        if not manual and not feed and (not Prefs.get('checkUpdates', True) or now - float(Prefs.get('lastUpdateCheck', 0)) < 86400):
             return
         Prefs.set('lastUpdateCheck', now)
 
         def work():
-            latest, error = None, ''
+            latest, assets, error = None, {}, ''
             try:
-                import urllib.request
-                req = urllib.request.Request(RELEASES_API, headers={'User-Agent': f'mdview/{VERSION}', 'Accept': 'application/vnd.github+json'})
-                with urllib.request.urlopen(req, timeout=15) as r:
-                    latest = str(json.load(r).get('tag_name') or '').lstrip('v') or None
+                info = json.loads(self.fetch(feed or RELEASES_API, 15))
+                latest = str(info.get('tag_name') or '').lstrip('v') or None
+                assets = {a.get('name'): a.get('browser_download_url') for a in info.get('assets') or []}
             except Exception as e:
                 error = str(e)
-            GLib.idle_add(self.update_checked, latest, manual, error)
+            GLib.idle_add(self.update_checked, latest, assets, manual, error)
         threading.Thread(target=work, daemon=True).start()
 
     @staticmethod
     def version_key(v):
         return [int(x) if x.isdigit() else 0 for x in re.split(r'[.-]', v)]
 
-    def update_checked(self, latest, manual, error):
-        if DEBUG:
-            print('update check: latest', latest, 'running', VERSION, file=sys.stderr)
-        docs = self.documents()
-        front = self.get_active_window() if isinstance(self.get_active_window(), DocumentWindow) else (docs[0] if docs else None)
+    def update_checked(self, latest, assets, manual, error):
+        self.update_log('latest', latest, 'running', VERSION)
+        front = self.front_document()
         if latest and self.version_key(latest) > self.version_key(VERSION):
-            self.available_update = latest
-            if front and (manual or latest != Prefs.get('skippedVersion')):
+            self.available_update, self.update_assets = latest, assets
+            if (Prefs.get('autoUpdate', True) or self.update_testing) and self.can_install():
+                self.download_update()
+            elif front and (manual or latest != Prefs.get('skippedVersion')):
                 front.js('MDV.updateAvailable(' + js_string(latest) + ')')
-        elif manual and front:
-            dialog = Gtk.MessageDialog(transient_for=front, modal=True, message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.CLOSE,
-                                       text=f'mdview {VERSION} is the latest version.' if latest else 'Could not check for updates.')
-            if not latest:
-                dialog.format_secondary_text(error or 'GitHub did not answer.')
-            dialog.run()
-            dialog.destroy()
+        else:
+            if self.update_testing:
+                os._exit(3)
+            if manual and front:
+                dialog = Gtk.MessageDialog(transient_for=front, modal=True, message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.CLOSE,
+                                           text=f'mdview {VERSION} is the latest version.' if latest else 'Could not check for updates.')
+                if not latest:
+                    dialog.format_secondary_text(error or 'GitHub did not answer.')
+                dialog.run()
+                dialog.destroy()
         return False
+
+    def download_update(self, manual=False):
+        """Download the new version, check it, and leave it ready to swap in."""
+        version, assets = self.available_update, self.update_assets
+        if not version or self.update_busy:
+            return
+        if not self.can_install() or not assets.get(self.ASSET) or not assets.get('SHA256SUMS'):
+            Gio.AppInfo.launch_default_for_uri(RELEASES_PAGE, None)
+            return
+        if self.staged_update:
+            self.update_ready(version)
+            return
+        self.update_busy = True
+
+        def work():
+            try:
+                sums = self.fetch(assets['SHA256SUMS']).decode('utf-8', 'replace')
+                data = self.fetch(assets[self.ASSET])
+                digest = hashlib.sha256(data).hexdigest()
+                if not any(line.split()[:1] == [digest] and line.split()[-1].lstrip('*') == self.ASSET for line in sums.splitlines() if line.strip()):
+                    raise ValueError('the download does not match the release checksum')
+                target = DATA_DIR / 'update' / version
+                shutil.rmtree(target, ignore_errors=True)
+                target.mkdir(parents=True)
+                archive = target / self.ASSET
+                archive.write_bytes(data)
+                with tarfile.open(archive) as tar:
+                    for m in tar.getmembers():          # nothing absolute, nothing that climbs out, no links
+                        if m.name.startswith('/') or '..' in Path(m.name).parts or m.issym() or m.islnk() or not (m.isfile() or m.isdir()):
+                            raise ValueError('the download contains an unexpected entry')
+                    tar.extractall(target)
+                root = next((d for d in target.iterdir() if d.is_dir()), None)
+                if not root or not (root / 'linux' / 'mdview.py').is_file() or not (root / 'Resources' / 'viewer.html').is_file() \
+                        or (root / 'VERSION').read_text().strip() != version:
+                    raise ValueError('the download did not pass verification')
+                GLib.idle_add(self.update_staged, version, root)
+            except Exception as e:
+                GLib.idle_add(self.update_failed, str(e), manual)
+        threading.Thread(target=work, daemon=True).start()
+
+    def update_failed(self, why, manual):
+        self.update_busy = False
+        self.update_log('failed:', why)
+        if self.update_testing:
+            os._exit(4)
+        front = self.front_document()
+        if manual and front:
+            front.show_error('The update could not be installed.', why)
+        return False
+
+    def update_staged(self, version, root):
+        self.update_busy = False
+        self.staged_update = root
+        self.update_log('staged', version)
+        if self.update_testing:
+            self.quit()
+        else:
+            self.update_ready(version)
+        return False
+
+    def update_ready(self, version):
+        front = self.front_document()
+        if front:
+            front.js('MDV.updateReady(' + js_string(version) + ')')
+
+    def install_now(self):
+        """Restart to update: quit (unsaved documents still ask first), swap, and start the new version."""
+        if not self.staged_update:
+            self.download_update(manual=True)
+            return
+        self.relaunch = True
+        self.quit_app()
+
+    def install_staged(self):
+        """Called as the app quits: swap the staged version into the install folder."""
+        root, lib = self.staged_update, self.lib_dir()
+        if not root or not self.can_install():
+            return
+        moved = []
+        try:
+            for name in ('Resources', 'linux'):
+                old = lib / (name + '.previous')
+                shutil.rmtree(old, ignore_errors=True)
+                (lib / name).rename(old)
+                moved.append(name)
+                shutil.copytree(root / name, lib / name)
+            shutil.copy2(root / 'VERSION', lib / 'VERSION')
+        except OSError as e:
+            self.update_log('install failed:', e)
+            for name in moved:                              # put the old version back
+                shutil.rmtree(lib / name, ignore_errors=True)
+                (lib / (name + '.previous')).rename(lib / name)
+            return
+        for name in moved:
+            shutil.rmtree(lib / (name + '.previous'), ignore_errors=True)
+        shutil.rmtree(root.parent, ignore_errors=True)
+        self.update_log('installed')
+        if self.relaunch:
+            subprocess.Popen([sys.executable, str(lib / 'linux' / 'mdview.py')], start_new_session=True)
+
+    def do_shutdown(self):
+        self.install_staged()
+        Gtk.Application.do_shutdown(self)
 
     def zoom(self, delta):
         z = 1.0 if delta is None else max(0.5, min(3.0, round(float(Prefs.get('zoom', 1.0)) + delta, 1)))
@@ -1085,7 +1429,9 @@ class App(Gtk.Application):
             start.destroy()
         return w
 
-    def open_path(self, path, anchor=None, start_mode=None, replacing=None):
+    def open_path(self, path, anchor=None, start_mode=None, replacing=None, source=None, new_window=False):
+        """Open a file. Coming from a link in `source`, it takes over that window (with a back button) unless that
+        window has unsaved edits or a new window was asked for."""
         p = Path(path).expanduser()
         if not p.is_file():
             Gdk.beep()
@@ -1102,6 +1448,10 @@ class App(Gtk.Application):
                 Gtk.RecentManager.get_default().add_item(p.as_uri())
             except Exception:
                 pass
+        if source is not None and not new_window and source.can_leave:
+            source.navigate(p, anchor)
+            source.present()
+            return source
         w = DocumentWindow(self, p, anchor, start_mode)
         if self.snapshot:
             w.snapshot_path = self.snapshot
@@ -1135,7 +1485,7 @@ class App(Gtk.Application):
                 self.open_path(f)
         dialog.destroy()
 
-    def handle_link(self, uri, window):
+    def handle_link(self, uri, window, new_window=False):
         parts = urlsplit(uri)
         if parts.scheme in ('file', SCHEME) and not parts.netloc:
             p = Path(unquote(parts.path))
@@ -1143,7 +1493,7 @@ class App(Gtk.Application):
                 Gdk.beep()
                 return
             if p.is_file() and p.suffix.lower() in MD_EXT:
-                self.open_path(p, unquote(parts.fragment) or None)
+                self.open_path(p, unquote(parts.fragment) or None, source=window, new_window=new_window)
                 return
             if p.is_file() and os.access(p, os.X_OK):      # never launch programs from a document link
                 Gio.AppInfo.launch_default_for_uri(p.parent.as_uri(), None)
@@ -1282,9 +1632,40 @@ def self_test(app, folder):
                 for d in app.documents():
                     if d.path == target.resolve():
                         d.close()
-                quit_flow()
+                navigate_flow()
             wait('the saved file to open', lambda: any(d.path == target.resolve() for d in app.documents()), reopened)
         type_into(w, '# Fresh\n', typed)
+
+    def navigate_flow():
+        a, b = folder / 'nav-a.md', folder / 'nav-b.md'
+        a.write_text('[to b](nav-b.md)\n', encoding='utf-8')
+        b.write_text('# B\n', encoding='utf-8')
+        w = app.open_path(a)
+
+        def showing(name):
+            return lambda: w.loaded and w.path is not None and w.path.name == name
+
+        def loaded():
+            before = len(app.documents())
+            app.open_path(b, source=w)
+
+            def at_b():
+                check('A link to another note opens in the same window', len(app.documents()) == before)
+                w.go_back()
+
+                def at_a():
+                    w.go_forward()
+
+                    def at_b_again():
+                        check('Back and Forward move between the two notes', True)
+                        check('The version that was replaced is kept in the history',
+                              original in [History.text(v['id'], file.resolve()) for v in History.list(file.resolve())])
+                        w.close()
+                        wait('the window to close', lambda: not is_open(w), quit_flow)
+                    wait('Forward', showing('nav-b.md'), at_b_again)
+                wait('Back', showing('nav-a.md'), at_a)
+            wait('the link to open', showing('nav-b.md'), at_b)
+        wait('the page to load', lambda: w.loaded, loaded)
 
     def quit_flow():
         file.write_text(original, encoding='utf-8')

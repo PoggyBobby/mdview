@@ -77,6 +77,9 @@ enum SelfTest {
                             answer(d2, "Save") {
                                 wait("the window to close", { !isOpen(d2) }) {
                                     check("Save writes the edits, then closes", read(file) == original + "EDITED\n")
+                                    let real = file.standardizedFileURL.resolvingSymlinksInPath()          // the path the document itself uses
+                                    let kept = History.list(for: real).compactMap { $0["id"] as? String }.compactMap { History.text($0, for: real) }
+                                    check("The version that was replaced is kept in the history", kept.contains(original))
                                     encodingFlow()
                                 }
                             }
@@ -116,7 +119,33 @@ enum SelfTest {
                     check("Saving an untitled document writes the file and reopens it as that file", read(target) == "# Fresh\n" && !isOpen(d))
                     unsetenv("MDVIEW_TEST_SAVE_PATH")
                     app.documents.first { $0.url?.lastPathComponent == "from-untitled.md" }?.window.close()
-                    quitFlow()
+                    navigateFlow()
+                }
+            }
+        }
+    }
+
+    /// Following a link shows the other note in the same window, with Back and Forward.
+    private static func navigateFlow() {
+        let a = dir.appendingPathComponent("nav-a.md"), b = dir.appendingPathComponent("nav-b.md")
+        try? "[to b](nav-b.md)\n".write(to: a, atomically: true, encoding: .utf8)
+        try? "# B\n".write(to: b, atomically: true, encoding: .utf8)
+        app.open(a)
+        guard let d = app.documents.first(where: { $0.url?.lastPathComponent == "nav-a.md" }) else { check("document opened", false); finish() }
+        let showing: (String) -> () -> Bool = { name in { d.loaded && d.url?.lastPathComponent == name } }
+        wait("the page to load", { d.loaded }) {
+            let before = app.documents.count
+            app.open(b, from: d)
+            wait("the link to open", showing("nav-b.md")) {
+                check("A link to another note opens in the same window", app.documents.count == before)
+                d.goBack(nil)
+                wait("Back", showing("nav-a.md")) {
+                    d.goForward(nil)
+                    wait("Forward", showing("nav-b.md")) {
+                        check("Back and Forward move between the two notes", true)
+                        d.window.close()
+                        wait("the window to close", { !isOpen(d) }) { quitFlow() }
+                    }
                 }
             }
         }
