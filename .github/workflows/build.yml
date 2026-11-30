@@ -24,6 +24,9 @@ jobs:
           MDVIEW_SNAPSHOT_DELAY=5 MDVIEW_SNAPSHOT_JS="$(cat tests/editor_test.js)" build/MDView.app/Contents/MacOS/MDView --snapshot editor.png edit-me.md 2>&1 | tee editor.txt
           grep -q 'EDITOR-TEST PASS' editor.txt
           grep -q 'SAVED-BY-TEST' edit-me.md
+          ls edit-me-*.png
+      - name: Dialog self-test (close, quit, first save, encoding)
+        run: build/MDView.app/Contents/MacOS/MDView --self-test "$RUNNER_TEMP/selftest" | tee selftest.txt && grep -q 'SELF-TEST PASS' selftest.txt
       - name: Large document timing
         run: |
           python3 tests/make_large.py large.md 400
@@ -62,6 +65,9 @@ jobs:
           MDVIEW_SNAPSHOT_DELAY=5 MDVIEW_SNAPSHOT_JS="$(cat tests/editor_test.js)" xvfb-run -a -s "-screen 0 1200x2400x24" python3 linux/mdview.py --snapshot editor.png edit-me.md 2>&1 | tee editor.txt
           grep -q 'EDITOR-TEST PASS' editor.txt
           grep -q 'SAVED-BY-TEST' edit-me.md
+          ls edit-me-*.png
+      - name: Dialog self-test (close, quit, first save, encoding)
+        run: xvfb-run -a -s "-screen 0 1200x900x24" python3 linux/mdview.py --self-test "$RUNNER_TEMP/selftest" 2>&1 | tee selftest.txt && grep -q 'SELF-TEST PASS' selftest.txt
       - name: Large document timing
         run: |
           python3 tests/make_large.py large.md 400

@@ -65,6 +65,15 @@ enum Roots {
         return byName[name.lowercased()].map { URL(fileURLWithPath: $0) }
     }
 
+    /// Names of the Markdown notes under `root` (no extension), for [[wikilink]] completion.
+    static func noteNames(in root: URL) -> [String] {
+        _ = resolve(name: "", in: root)                     // builds or reuses the index
+        let files = indexes[root.standardizedFileURL.path]?.byName.values.map { $0 } ?? []
+        let names = files.filter { mdExtensions.contains(($0 as NSString).pathExtension.lowercased()) }
+            .map { (($0 as NSString).lastPathComponent as NSString).deletingPathExtension }
+        return Array(Set(names).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }.prefix(5000))
+    }
+
     /// Obsidian-style link target: relative to the file's folder first, then by name anywhere in the root.
     static func resolveWikilink(_ target: String, from file: URL) -> URL? {
         let fm = FileManager.default

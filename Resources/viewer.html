@@ -179,10 +179,41 @@ body.mode-edit main { display: none; }
 #fmt { display: flex; flex-wrap: wrap; gap: 1px; padding: 5px 8px; border-bottom: 1px solid var(--border); }
 #fmt .tb { height: 26px; min-width: 28px; padding: 0 5px; color: var(--muted); font: 600 13px/1 -apple-system, system-ui, sans-serif; }
 #fmt .tb:hover { color: var(--fg); } #fmt .sep { width: 1px; margin: 4px 5px; background: var(--border); }
-#editor { flex: 1; min-height: 0; width: 100%; resize: none; border: 0; outline: 0; margin: 0; padding: 22px 26px 45vh; background: var(--bg); color: var(--fg);
-  font: 14px/1.65 ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace; tab-size: 4; white-space: pre-wrap; overflow-wrap: break-word; caret-color: var(--accent); }
-body.mode-edit #editor { padding-left: max(26px, calc((100% - 780px) / 2)); padding-right: max(26px, calc((100% - 780px) / 2)); }
-#editor::selection { background: color-mix(in srgb, var(--accent) 28%, transparent); }
+/* The source view is a transparent textarea stacked exactly on top of #hl, which draws the same text one element per line, coloured. */
+#scroller { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+#stack { display: grid; position: relative; min-height: 100%; }
+#hl, #editor { grid-area: 1 / 1; box-sizing: border-box; width: 100%; min-width: 0; margin: 0; border: 0; padding: 22px 26px 45vh;
+  font: var(--ed-size, 14px)/1.65 ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace; letter-spacing: 0; tab-size: 4;
+  white-space: pre-wrap; overflow-wrap: break-word; }
+body.mode-edit #hl, body.mode-edit #editor { padding-left: max(26px, calc((100% - 780px) / 2)); padding-right: max(26px, calc((100% - 780px) / 2)); }
+#hl { color: var(--fg); pointer-events: none; user-select: none; -webkit-user-select: none; }
+#hl .ln:empty::before { content: "\200b"; }
+#editor { display: block; height: 100%; resize: none; outline: 0; overflow: hidden; background: transparent; color: transparent; caret-color: var(--accent); }
+#editor::selection { color: transparent; background: color-mix(in srgb, var(--accent) 28%, transparent); }
+#editor::placeholder { color: var(--muted); }
+.t-mark, .t-meta, .t-url { color: var(--muted); } .t-h { color: var(--accent); font-weight: 700; } .t-h .t-mark { color: inherit; opacity: .55; }
+.t-b { font-weight: 700; } .t-i { font-style: italic; } .t-s { color: var(--muted); text-decoration: line-through; }
+.t-code { color: var(--h-str); } .t-link { color: var(--accent); } .t-key { color: var(--h-kw); } .t-math { color: var(--h-num); }
+.t-tag { color: var(--h-del); } .t-hi { background: var(--mark); border-radius: 2px; }
+#complete { position: fixed; z-index: 40; min-width: 200px; max-width: 360px; margin: 0; padding: 4px; list-style: none; background: var(--bg); border: 1px solid var(--border);
+  border-radius: 9px; box-shadow: 0 8px 26px rgba(0,0,0,.22); font: 13px/1.3 -apple-system, system-ui, "Segoe UI", Roboto, sans-serif; }
+#complete[hidden] { display: none; }
+#complete li { padding: 5px 9px; border-radius: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+#complete li.on { background: var(--accent); color: #fff; }
+#settings { position: fixed; inset: 0; z-index: 50; display: flex; align-items: flex-start; justify-content: center; padding: 9vh 16px 16px; background: rgba(0,0,0,.32);
+  font: 13px/1.35 -apple-system, system-ui, "Segoe UI", Roboto, sans-serif; overflow: auto; }
+#settings[hidden] { display: none; }
+#settings .sheet { width: 100%; max-width: 500px; padding: 20px 22px 16px; background: var(--bg); border: 1px solid var(--border); border-radius: 13px; box-shadow: 0 18px 60px rgba(0,0,0,.35); }
+#settings h2 { margin: 0 0 12px; padding: 0; border: 0; font-size: 16px; }
+#settings .row { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 38px; padding: 4px 0; border-top: 1px solid var(--border); }
+#settings .row > span:first-child { flex: 1; } #settings .row small { display: block; color: var(--muted); font-size: 11.5px; }
+#settings select, #settings input[type=text] { font: inherit; color: var(--fg); background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px; padding: 4px 7px; width: 180px; }
+#settings input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--accent); }
+#settings .foot { flex-wrap: wrap; padding-top: 12px; color: var(--muted); }
+#settings button { font: inherit; padding: 5px 11px; margin-left: 6px; border-radius: 7px; border: 1px solid var(--border); background: var(--code-bg); color: var(--fg); cursor: pointer; }
+#settings button:hover { border-color: var(--accent); color: var(--accent); }
+#settings #set-done { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+main li > input[type=checkbox]:not([disabled]) { cursor: pointer; }
 #status { display: flex; justify-content: space-between; gap: 12px; padding: 5px 12px; border-top: 1px solid var(--border); color: var(--muted);
   font: 11.5px/1.3 -apple-system, system-ui, "Segoe UI", Roboto, sans-serif; white-space: nowrap; overflow: hidden; user-select: none; -webkit-user-select: none; }
 #banner { position: fixed; top: calc(var(--bar-h) + 10px); left: 50%; transform: translateX(-50%); z-index: 25; display: flex; align-items: center; gap: 10px; max-width: calc(100% - 28px);
@@ -195,9 +226,9 @@ body.mode-edit #editor { padding-left: max(26px, calc((100% - 780px) / 2)); padd
 #toc { top: var(--bar-h); }
 #start .actions { display: flex; gap: 10px; justify-content: center; margin-bottom: 1.8em; }
 body.exporting { padding-top: 0; }
-body.exporting #bar, body.exporting #editor-pane, body.exporting #toc, body.exporting #findbar, body.exporting #banner, body.exporting #menu { display: none !important; }
+body.exporting #bar, body.exporting #editor-pane, body.exporting #toc, body.exporting #findbar, body.exporting #banner, body.exporting #menu, body.exporting #settings, body.exporting #complete { display: none !important; }
 body.exporting main { display: block !important; margin: 0 auto !important; max-width: var(--max) !important; padding: 36px 44px 96px !important; }
-@media print { #toc, #findbar, #bar, #editor-pane, #banner, #menu, .copy, a.anchor { display: none !important; } body { padding-top: 0 !important; } main { display: block !important; margin: 0 !important; max-width: none !important; padding: 0 !important; } .codeblock pre { white-space: pre-wrap; } }
+@media print { #toc, #findbar, #bar, #editor-pane, #banner, #menu, #settings, #complete, .copy, a.anchor { display: none !important; } body { padding-top: 0 !important; } main { display: block !important; margin: 0 !important; max-width: none !important; padding: 0 !important; } .codeblock pre { white-space: pre-wrap; } }
 </style>
 <script src="mdview://app/vendor/marked.umd.js"></script>
 <script src="mdview://app/vendor/highlight.min.js"></script>
@@ -228,6 +259,23 @@ body.exporting main { display: block !important; margin: 0 auto !important; max-
   <button type="button" role="menuitem" data-action="externalEditor">Open in external editor</button>
   <button type="button" role="menuitem" data-action="reveal">Show in folder</button>
   <button type="button" role="menuitem" data-action="copyPath">Copy path</button>
+  <hr>
+  <button type="button" role="menuitem" data-action="settings">Settings…</button>
+</div>
+<ul id="complete" role="listbox" aria-label="Notes" hidden></ul>
+<div id="settings" role="dialog" aria-modal="true" aria-labelledby="set-title" hidden>
+  <div class="sheet">
+    <h2 id="set-title">Settings</h2>
+    <label class="row"><span>Appearance</span><select data-set="appearance"><option value="system">Match system</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+    <label class="row"><span>Open files in</span><select data-set="defaultMode"><option value="read">Read</option><option value="split">Split</option><option value="edit">Edit</option></select></label>
+    <label class="row"><span>Editor text size</span><select data-set="editorFontSize" data-kind="number"><option>12</option><option>13</option><option>14</option><option>15</option><option>16</option><option>18</option><option>20</option></select></label>
+    <label class="row"><span>Color Markdown in the editor</span><input type="checkbox" data-set="highlight"></label>
+    <label class="row"><span>Check spelling while typing</span><input type="checkbox" data-set="spellcheck"></label>
+    <label class="row"><span>Save pasted images in<small>A folder next to the note, such as “assets”. Empty means beside the note.</small></span><input type="text" data-set="imageFolder" placeholder="Beside the note" spellcheck="false"></label>
+    <label class="row"><span>External editor<small>App name or command. Empty picks one automatically.</small></span><input type="text" data-set="externalEditor" placeholder="Automatic" spellcheck="false"></label>
+    <label class="row"><span>Check for updates automatically<small>Asks GitHub for the latest version once a day. Nothing about you or your files is sent.</small></span><input type="checkbox" data-set="checkUpdates"></label>
+    <div class="row foot"><span id="set-version"></span><span><button type="button" data-action="checkUpdates">Check now</button><button type="button" data-action="makeDefault">Make default for Markdown</button><button type="button" id="set-done">Done</button></span></div>
+  </div>
 </div>
 <div id="banner" role="alert" hidden><span id="banner-text"></span><span id="banner-actions"></span></div>
 <section id="editor-pane" aria-label="Editor">
@@ -248,7 +296,10 @@ body.exporting main { display: block !important; margin: 0 auto !important; max-
     <button class="tb" type="button" data-fmt="table" title="Table"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y="2.5" width="12.4" height="11" rx="2"/><path d="M1.8 6.3h12.4M1.8 9.9h12.4M6 2.5v11M10 2.5v11"/></svg></button>
     <button class="tb" type="button" data-fmt="hr" title="Divider"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h12"/></svg></button>
   </div>
-  <textarea id="editor" spellcheck="true" autocapitalize="off" autocomplete="off" aria-label="Markdown source"></textarea>
+  <div id="scroller"><div id="stack">
+    <div id="hl" aria-hidden="true"></div>
+    <textarea id="editor" spellcheck="true" autocapitalize="off" autocomplete="off" aria-label="Markdown source" placeholder="Start writing…"></textarea>
+  </div></div>
   <div id="status"><span id="st-pos"></span><span id="st-count"></span></div>
 </section>
 <div id="findbar" hidden>

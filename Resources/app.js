@@ -3,11 +3,12 @@
                  find / findNext / findPrev / toggleTOC / scrollToHeading / exportData / setExporting / start
    Page -> host: window.webkit.messageHandlers.mdv.postMessage({type, ...}) with types
      scroll, toc, wikilink, copy, title, open, openPanel, rendered,
-     save {text}, dirty {dirty}, pref {key, value}, action {name} */
+     save {text}, dirty {dirty}, mode {mode}, pref {key, value}, action {name},
+     setting {key, value}, image {id, name, mime, data}, notes {} */
 (function () {
   'use strict';
   const $ = id => document.getElementById(id);
-  const content = $('content'), toc = $('toc'), editor = $('editor'), bar = $('bar'), findbar = $('findbar'), findInput = $('find-input'), findCount = $('find-count');
+  const content = $('content'), toc = $('toc'), editor = $('editor'), bar = $('bar'), hl = $('hl'), scroller = $('scroller'), findbar = $('findbar'), findInput = $('find-input'), findCount = $('find-count');
   const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const post = (type, body) => { try { window.webkit.messageHandlers.mdv.postMessage(Object.assign({ type }, body || {})); } catch (e) { } };
   const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
@@ -311,6 +312,8 @@
       if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, viaApp); else viaApp();
       return;
     }
+    const box = e.target.closest('main input[type=checkbox]');
+    if (box) { toggleTask(box); return; }
     const a = e.target.closest('a'); if (!a) return;
     if (a.dataset.path) { e.preventDefault(); post('open', { path: a.dataset.path }); return; }
     const href = a.getAttribute('href') || '';
@@ -350,7 +353,7 @@
 
   // ---------- document state ----------
   let first = true, lastMarkdown = null, renderGen = 0, lastMs = 0, blocks = [];
-  let mode = 'read', editLayout = 'split', canEdit = false, savedText = '', eol = '\n', dirty = false, editorLoaded = false;
+  let mode = 'read', editLayout = 'split', canEdit = false, untitled = false, savedText = '', eol = '\n', dirty = false, editorLoaded = false;
   let pendingSave = null, renderTimer = null, lastCaretSync = 0;
   const norm = t => t.replace(/\r\n?/g, '\n');
   const toDisk = t => eol === '\n' ? t : t.replace(/\n/g, eol);
@@ -380,6 +383,7 @@
     }
     html += renderBody(body, countLines(md, md.length - body.length));
     const t = document.createElement('template'); t.innerHTML = html; sanitize(t.content);
+    if (canEdit) t.content.querySelectorAll('li > input[type=checkbox][disabled]').forEach(b => { b.disabled = false; });
     content.replaceChildren(t.content);
     blocks = Array.from(content.children).filter(el => el.dataset.line !== undefined).map(el => ({ el, line: +el.dataset.line }));
     buildTOC();
@@ -422,26 +426,119 @@
     else if (y < barH() + 30 || y > window.innerHeight - 70) window.scrollBy(0, y - window.innerHeight * 0.4);
   }
   const caretLine = () => editorLoaded ? countLines(editor.value, editor.selectionStart) : 0;
-  let mirror = null;
-  function caretY(idx) {                      // pixel offset of a text position inside the (wrapping) editor
-    if (!mirror) {
-      mirror = document.createElement('div'); mirror.setAttribute('aria-hidden', 'true');
-      mirror.style.cssText = 'position:absolute;visibility:hidden;pointer-events:none;top:0;left:-99999px;white-space:pre-wrap;overflow-wrap:break-word;box-sizing:border-box;';
-      document.body.appendChild(mirror);
+  // ---------- source view: the same text as the textarea, one element per line, coloured ----------
+  let hlLines = [], hlStates = [0], hlOn = true;
+  const INLINE = /`[^`\n]+`|\*\*(?=\S)(?:[^*\n]|\*(?!\*))+\*\*|__(?=\S)[^_\n]+__|~~(?=\S)[^~\n]+~~|==(?=\S)[^=\n]+==|!?\[\[[^\]\n]+\]\]|!?\[[^\]\n]*\]\([^)\n]*\)|\[\^[^\]\n]+\]|\*(?=\S)[^*\n]+\*|\b_(?=\S)[^_\n]+_\b|\$(?=\S)[^$\n]*[^$\s]\$(?!\d)|<\/?[a-zA-Z][^>\n]*>|https?:\/\/[^\s)>\]]+/g;
+  const span = (cls, text) => `<span class="${cls}">${esc(text)}</span>`;
+  function inlineHL(text) {
+    let out = '', last = 0, m; INLINE.lastIndex = 0;
+    while ((m = INLINE.exec(text))) {
+      const t = m[0], c = t[0], k = t.lastIndexOf('](');
+      out += esc(text.slice(last, m.index)); last = m.index + t.length;
+      if (c === '`') out += span('t-code', t);
+      else if (t.startsWith('**') || t.startsWith('__')) out += span('t-b', t);
+      else if (t.startsWith('~~')) out += span('t-s', t);
+      else if (t.startsWith('==')) out += span('t-hi', t);
+      else if (t.startsWith('[^')) out += span('t-key', t);
+      else if ((c === '[' || c === '!') && k > 0) out += span('t-link', t.slice(0, k + 1)) + span('t-url', t.slice(k + 1));
+      else if (c === '[' || c === '!') out += span('t-link', t);
+      else if (c === '*' || c === '_') out += span('t-i', t);
+      else if (c === '$') out += span('t-math', t);
+      else if (c === '<') out += span('t-tag', t);
+      else out += span('t-url', t);
     }
-    const cs = getComputedStyle(editor);
-    for (const k of ['fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'letterSpacing', 'tabSize', 'paddingTop', 'paddingLeft', 'paddingRight']) mirror.style[k] = cs[k];
-    mirror.style.width = editor.clientWidth + 'px';
-    mirror.textContent = editor.value.slice(0, idx);
-    const mark = document.createElement('span'); mark.textContent = '​'; mirror.appendChild(mark);
-    const y = mark.offsetTop; mirror.textContent = '';
-    return y;
+    return out + esc(text.slice(last));
   }
-  function placeCaretAtLine(line) {
+  /* Colours one line. `st` is the state the line starts in: 0, 'fm' (front matter), 'm' (math block) or 'f' + the open fence. */
+  function lineHL(text, st, i) {
+    if (!hlOn) return [esc(text), 0];
+    if (st === 'fm') {
+      if (/^(---|\.\.\.)\s*$/.test(text)) return [span('t-meta', text), 0];
+      const kv = /^([A-Za-z0-9_.-]+)(\s*:)(.*)$/.exec(text);
+      return [kv ? span('t-key', kv[1]) + span('t-meta', kv[2]) + esc(kv[3]) : esc(text), 'fm'];
+    }
+    if (st === 'm') return [span('t-math', text), text.includes('$$') ? 0 : 'm'];
+    if (st) {
+      const fence = st.slice(1), t = text.trim();
+      const closes = t.length >= fence.length && t.split(fence[0]).join('') === '';
+      return closes ? [span('t-meta', text), 0] : [span('t-code', text), st];
+    }
+    if (i === 0 && /^---\s*$/.test(text)) return [span('t-meta', text), 'fm'];
+    const f = /^\s{0,3}(`{3,}|~{3,})/.exec(text);
+    if (f) return [span('t-meta', text), 'f' + f[1]];
+    const tm = text.trim();
+    if (tm.startsWith('$$')) return [span('t-math', text), tm.length > 2 && tm.slice(2).includes('$$') ? 0 : 'm'];
+    const h = /^(#{1,6})(?=\s|$)/.exec(text);
+    if (h) return [`<span class="t-h">${span('t-mark', h[1])}${inlineHL(text.slice(h[1].length))}</span>`, 0];
+    if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(text)) return [span('t-mark', text), 0];
+    let out = '', rest = text, m;
+    if ((m = /^\s*(?:>\s?)+/.exec(rest))) {
+      out += span('t-mark', m[0]); rest = rest.slice(m[0].length);
+      if ((m = /^\[![A-Za-z]+\][+-]?/.exec(rest))) { out += span('t-key', m[0]); rest = rest.slice(m[0].length); }
+    }
+    if ((m = /^(\s*)([-*+]|\d+[.)])(\s+)(\[[ xX]\](?=\s|$))?/.exec(rest))) {
+      out += m[1] + span('t-mark', m[2]) + m[3] + (m[4] ? span('t-key', m[4]) : ''); rest = rest.slice(m[0].length);
+    } else if ((m = /^\[\^[^\]]+\]:/.exec(rest))) { out += span('t-key', m[0]); rest = rest.slice(m[0].length); }
+    return [out + inlineHL(rest), 0];
+  }
+  /* Brings #hl in line with the textarea. Only the lines that changed are rebuilt; the lines after them are
+     re-coloured only for as long as the state they start in differs (say, after opening a code fence). */
+  function syncHL(force) {
+    const lines = editor.value.split('\n');
+    if (!force && lines[0] !== hlLines[0] && (/^---/.test(lines[0]) || /^---/.test(hlLines[0] || ''))) force = true;
+    const old = force ? [] : hlLines, oldStates = force ? [0] : hlStates;
+    if (force) hl.replaceChildren();
+    let a = 0; const max = Math.min(lines.length, old.length);
+    while (a < max && lines[a] === old[a]) a++;
+    let bn = lines.length, bo = old.length;
+    while (bn > a && bo > a && lines[bn - 1] === old[bo - 1]) { bn--; bo--; }
+    if (a === bn && a === bo) return;
+    if (bo > a) { const r = document.createRange(); r.setStartBefore(hl.children[a]); r.setEndAfter(hl.children[bo - 1]); r.deleteContents(); }
+    const states = oldStates.slice(0, a + 1); let html = '';
+    for (let i = a; i < bn; i++) { const [h, next] = lineHL(lines[i], states[i], i); html += `<div class="ln">${h}</div>`; states.push(next); }
+    const after = hl.children[a] || null;
+    if (html) { const t = document.createElement('template'); t.innerHTML = html; hl.insertBefore(t.content, after); }
+    let i = bn, j = bo, el = after;
+    while (i < lines.length && states[i] !== oldStates[j]) {
+      const [h, next] = lineHL(lines[i], states[i], i); el.innerHTML = h; states.push(next); el = el.nextElementSibling; i++; j++;
+    }
+    for (let k = j + 1; k < oldStates.length; k++) states.push(oldStates[k]);
+    hlLines = lines; hlStates = states;
+  }
+  function setEditorText(text) { editor.value = text; syncHL(); }
+  function caretRect(idx) {                   // where a text position is on screen
+    const v = editor.value, el = hl.children[countLines(v, idx)];
+    if (!el) return hl.getBoundingClientRect();
+    let off = idx - (v.lastIndexOf('\n', idx - 1) + 1), n;
+    const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    while ((n = w.nextNode())) {
+      if (off <= n.length) {
+        const r = document.createRange(), atEnd = off === n.length;
+        r.setStart(n, atEnd ? Math.max(0, off - 1) : off); r.setEnd(n, atEnd ? off : off + 1);
+        const rects = r.getClientRects(), rc = rects[atEnd ? rects.length - 1 : 0];
+        if (rc) { const x = atEnd ? rc.right : rc.left; return { left: x, right: x, top: rc.top, bottom: rc.bottom }; }
+        break;
+      }
+      off -= n.length;
+    }
+    const b = el.getBoundingClientRect(), pad = parseFloat(getComputedStyle(hl).paddingLeft) || 0;
+    return { left: b.left + pad, right: b.left + pad, top: b.top, bottom: b.bottom };
+  }
+  function revealCaret() {                    // keep the caret inside the visible part of the source view
+    if (mode === 'read') return;
+    const r = caretRect(editor.selectionStart), box = scroller.getBoundingClientRect();
+    if (r.top < box.top + 12) scroller.scrollTop -= box.top + 40 - r.top;
+    else if (r.bottom > box.bottom - 12) scroller.scrollTop += r.bottom - box.bottom + 60;
+  }
+  function lineStart(line) {
     const v = editor.value; let idx = 0;
     for (let n = 0; n < line; n++) { const j = v.indexOf('\n', idx); if (j < 0) break; idx = j + 1; }
+    return idx;
+  }
+  function placeCaretAtLine(line) {
+    const idx = lineStart(line), el = hl.children[Math.min(line, hl.children.length - 1)];
     editor.setSelectionRange(idx, idx);
-    editor.scrollTop = Math.max(0, caretY(idx) - 70);
+    scroller.scrollTop = Math.max(0, (el ? el.offsetTop : 0) - 70);
     updateStatus();
   }
 
@@ -451,7 +548,7 @@
     if ((m !== 'read' && !canEdit) || m === mode) return;
     const line = atLine !== undefined ? atLine : (previewVisible() ? previewLine() : caretLine());
     flushRender();
-    if (!editorLoaded) { editor.value = savedText; editorLoaded = true; }
+    ensureEditor();
     const wasReading = mode === 'read';
     mode = m;
     document.body.classList.toggle('mode-split', m === 'split');
@@ -467,6 +564,7 @@
     updateStatus();
     post('mode', { mode: m });
   }
+  function ensureEditor() { if (!editorLoaded) { editorLoaded = true; setEditorText(savedText); } }
   function setDirty(d) {
     if (d === dirty) return;
     dirty = d;
@@ -479,14 +577,15 @@
     eol = /\r\n/.test(md) ? '\r\n' : '\n';
     savedText = norm(md);
     if (editorLoaded && editor.value !== savedText) {
-      const at = editor.selectionStart, top = editor.scrollTop;
-      editor.value = savedText;
-      editor.setSelectionRange(Math.min(at, savedText.length), Math.min(at, savedText.length)); editor.scrollTop = top;
+      const at = editor.selectionStart;
+      setEditorText(savedText);
+      editor.setSelectionRange(Math.min(at, savedText.length), Math.min(at, savedText.length));
     }
     hideBanner(); setDirty(false); renderDoc(savedText); updateStatus();
   }
   function save() {
-    if (!canEdit || !dirty) return;
+    if (!canEdit || (!dirty && !untitled)) return;
+    ensureEditor();
     pendingSave = editor.value;
     post('save', { text: toDisk(pendingSave) });
   }
@@ -609,6 +708,129 @@
     edit(a, b, text, multi ? a : Math.max(a, s + d0), multi ? a + text.length : Math.max(a, en + d));
   }
 
+  // ---------- task boxes in the preview ----------
+  const TASK_RE = /^(\s*(?:>\s?)*(?:[-*+]|\d+[.)])\s+\[)([ xX])(\](?:\s|$))/;
+  function toggleTask(box) {                  // tick a box in the preview -> flip the matching "[ ]" in the source
+    if (!canEdit) return;
+    if (renderTimer !== null) {               // the preview is a moment behind the source: catch up, then find the same box again
+      const at = Array.from(content.querySelectorAll('input[type=checkbox]')).indexOf(box);
+      flushRender();
+      box = content.querySelectorAll('input[type=checkbox]')[at];
+      if (!box) return;
+      box.checked = !box.checked;
+    }
+    const block = box.closest('[data-line]');
+    if (!block) return;
+    const k = Array.from(block.querySelectorAll('input[type=checkbox]')).indexOf(box);
+    const next = blocks[blockFor(+block.dataset.line) + 1], stop = next ? next.line : Infinity;
+    ensureEditor();
+    const v = editor.value, wasClean = !dirty;
+    let line = +block.dataset.line, idx = lineStart(line), n = -1;
+    while (line < stop && idx <= v.length) {
+      let le = v.indexOf('\n', idx); if (le < 0) le = v.length;
+      const m = TASK_RE.exec(v.slice(idx, le));
+      if (m && ++n === k) {
+        const at = idx + m[1].length, ch = m[2] === ' ' ? 'x' : ' ';
+        if (mode === 'read') { editor.setRangeText(ch, at, at + 1, 'preserve'); editor.dispatchEvent(new Event('input', { bubbles: true })); }
+        else { const a = editor.selectionStart, b = editor.selectionEnd; edit(at, at + 1, ch, a, b); }
+        if (wasClean && mode === 'read' && !untitled) save();      // a tick while reading is saved straight away
+        return;
+      }
+      if (le >= v.length) break;
+      idx = le + 1; line++;
+    }
+  }
+
+  // ---------- pasted and dropped images ----------
+  let imageSeq = 0;
+  function insertImage(file) {
+    if (!canEdit) return;
+    if (untitled) { showBanner('Save this file before adding images, so they have a folder to go in.', [['Dismiss', hideBanner]]); return; }
+    if (file.size > 25 * 1024 * 1024) { showBanner('That image is larger than 25 MB.', [['Dismiss', hideBanner]], true); return; }
+    const reader = new FileReader();
+    reader.onload = () => post('image', { id: ++imageSeq, name: file.name || '', mime: file.type || '', data: String(reader.result).split(',')[1] || '' });
+    reader.readAsDataURL(file);
+  }
+  const imageFiles = dt => Array.from((dt && dt.files) || []).filter(f => /^image\//.test(f.type));
+  editor.addEventListener('paste', e => { const files = imageFiles(e.clipboardData); if (files.length) { e.preventDefault(); files.forEach(insertImage); } });
+  editor.addEventListener('dragover', e => { if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) e.preventDefault(); });
+  editor.addEventListener('drop', e => { const files = imageFiles(e.dataTransfer); if (files.length) { e.preventDefault(); editor.focus({ preventScroll: true }); files.forEach(insertImage); } });
+
+  // ---------- [[wikilink]] completion ----------
+  const complete = $('complete');
+  let notes = null, notesAt = 0, compItems = [], compSel = 0, compStart = -1;
+  function closeComplete() { if (!complete.hidden) { complete.hidden = true; compItems = []; } }
+  function updateComplete() {
+    if (mode === 'read' || untitled || editor.selectionStart !== editor.selectionEnd) { closeComplete(); return; }
+    const s = editor.selectionStart, v = editor.value, m = /\[\[([^\[\]|#\n]*)$/.exec(v.slice(v.lastIndexOf('\n', s - 1) + 1, s));
+    if (!m) { closeComplete(); return; }
+    if (Date.now() - notesAt > 15000) { notesAt = Date.now(); post('notes', {}); }
+    if (!notes) return;
+    const q = m[1].toLowerCase(), starts = [], has = [];
+    for (const name of notes) {
+      const l = name.toLowerCase();
+      if (l.startsWith(q)) { starts.push(name); if (starts.length >= 8) break; } else if (q && has.length < 8 && l.includes(q)) has.push(name);
+    }
+    compItems = starts.concat(has).slice(0, 8); compStart = s - m[1].length;
+    if (!compItems.length) { closeComplete(); return; }
+    if (complete.hidden) compSel = 0;
+    compSel = Math.min(compSel, compItems.length - 1);
+    complete.replaceChildren(...compItems.map((name, i) => {
+      const li = document.createElement('li'); li.textContent = name; li.setAttribute('role', 'option'); li.dataset.i = i; if (i === compSel) li.className = 'on'; return li;
+    }));
+    complete.hidden = false;
+    const r = caretRect(s), h = complete.offsetHeight, w = complete.offsetWidth;
+    complete.style.left = Math.max(6, Math.min(r.left, window.innerWidth - w - 6)) + 'px';
+    complete.style.top = (r.bottom + h + 10 > window.innerHeight ? Math.max(6, r.top - h - 4) : r.bottom + 4) + 'px';
+  }
+  function acceptComplete() {
+    const name = compItems[compSel], s = editor.selectionStart; if (name === undefined) return;
+    const closed = editor.value.slice(s, s + 2) === ']]';
+    closeComplete();
+    edit(compStart, s, name + (closed ? '' : ']]'), compStart + name.length + 2);
+  }
+  function completeKey(e) {                   // true when the key was used by the list
+    if (complete.hidden) return false;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { compSel = (compSel + (e.key === 'ArrowDown' ? 1 : compItems.length - 1)) % compItems.length; updateComplete(); }
+    else if (e.key === 'Enter' || e.key === 'Tab') acceptComplete();
+    else if (e.key === 'Escape') closeComplete();
+    else return false;
+    e.preventDefault(); return true;
+  }
+  complete.addEventListener('mousedown', e => { const li = e.target.closest('li'); e.preventDefault(); if (li) { compSel = +li.dataset.i; acceptComplete(); } });
+  editor.addEventListener('blur', closeComplete);
+  scroller.addEventListener('scroll', closeComplete, { passive: true });
+
+  // ---------- settings ----------
+  const settingsBox = $('settings');
+  let settings = {};
+  function applySettings(next) {
+    Object.assign(settings, next || {});
+    document.documentElement.style.setProperty('--ed-size', (Math.min(28, Math.max(10, +settings.editorFontSize || 14))) + 'px');
+    editor.spellcheck = settings.spellcheck !== false;
+    const on = settings.highlight !== false;
+    if (on !== hlOn) { hlOn = on; if (editorLoaded) syncHL(true); }
+    settingsBox.querySelectorAll('[data-set]').forEach(el => {
+      const v = settings[el.dataset.set];
+      if (el.type === 'checkbox') el.checked = v !== false; else if (document.activeElement !== el) el.value = v === undefined || v === null ? '' : String(v);
+    });
+    $('set-version').textContent = settings.version ? 'mdview ' + settings.version : '';
+    settingsBox.querySelector('[data-action="makeDefault"]').hidden = settings.canMakeDefault === false;
+  }
+  function openSettings() { closeMenu(); settingsBox.hidden = false; const first = settingsBox.querySelector('select'); if (first) first.focus(); }
+  function closeSettings() { settingsBox.hidden = true; if (mode !== 'read') editor.focus({ preventScroll: true }); }
+  settingsBox.addEventListener('change', e => {
+    const el = e.target.closest('[data-set]'); if (!el) return;
+    const value = el.type === 'checkbox' ? el.checked : el.dataset.kind === 'number' ? +el.value : el.value.trim();
+    applySettings({ [el.dataset.set]: value });
+    post('setting', { key: el.dataset.set, value });
+  });
+  settingsBox.addEventListener('click', e => {
+    if (e.target === settingsBox || e.target.id === 'set-done') { closeSettings(); return; }
+    const b = e.target.closest('button[data-action]'); if (b) post('action', { name: b.dataset.action });
+  });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !settingsBox.hidden) { e.stopPropagation(); closeSettings(); } }, true);
+
   // ---------- editor events ----------
   let statusIdx = -1, countTimer = null;
   function updateStatus() {
@@ -624,28 +846,35 @@
   }
   function caretMoved() {
     if (mode === 'read' || editor.selectionStart === statusIdx) return;
-    statusIdx = editor.selectionStart; updateStatus();
+    statusIdx = editor.selectionStart; updateStatus(); revealCaret(); updateComplete();
     if (mode === 'split' && renderTimer === null) { lastCaretSync = Date.now(); scrollPreviewToLine(caretLine(), false); }
   }
-  editor.addEventListener('input', () => { setDirty(editor.value !== savedText); scheduleRender(); statusIdx = editor.selectionStart; lastCaretSync = Date.now(); updateStatus(); });
+  editor.addEventListener('input', () => {
+    syncHL(); setDirty(editor.value !== savedText); scheduleRender();
+    statusIdx = editor.selectionStart; lastCaretSync = Date.now(); updateStatus();
+    if (mode !== 'read') { revealCaret(); updateComplete(); }
+  });
+  editor.addEventListener('scroll', () => { editor.scrollTop = 0; editor.scrollLeft = 0; });      // the textarea itself never scrolls; #scroller does
   editor.addEventListener('keydown', e => {
-    if (e.isComposing) return;
+    if (e.isComposing || completeKey(e)) return;
     if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) onEnter(e);
     else if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) onTab(e);
   });
   editor.addEventListener('keyup', caretMoved);
   editor.addEventListener('mouseup', () => setTimeout(caretMoved, 0));
   document.addEventListener('selectionchange', () => { if (document.activeElement === editor) caretMoved(); });
-  editor.addEventListener('scroll', () => {   // free scrolling: keep the preview roughly alongside
+  scroller.addEventListener('scroll', () => { // free scrolling: keep the preview roughly alongside
     if (mode !== 'split' || narrow() || Date.now() - lastCaretSync < 250) return;
-    const max = editor.scrollHeight - editor.clientHeight; if (max <= 0) return;
+    const max = scroller.scrollHeight - scroller.clientHeight; if (max <= 0) return;
     const docMax = document.documentElement.scrollHeight - window.innerHeight;
-    window.scrollTo(0, Math.round(editor.scrollTop / max * docMax));
+    window.scrollTo(0, Math.round(scroller.scrollTop / max * docMax));
   }, { passive: true });
   document.addEventListener('keydown', e => {
     const cmd = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
-    if (!cmd || e.altKey || document.body.classList.contains('start')) return;
+    if (!cmd || e.altKey) return;
     const k = e.key.toLowerCase();
+    if (k === ',' && !e.shiftKey) { e.preventDefault(); if (settingsBox.hidden) openSettings(); else closeSettings(); return; }
+    if (document.body.classList.contains('start') || !settingsBox.hidden) return;
     if (k === 's' && !e.shiftKey) { e.preventDefault(); save(); }
     else if (k === 'e' && !e.shiftKey) { e.preventDefault(); MDV.toggleEdit(); }
     else if (document.activeElement === editor && !e.shiftKey && (k === 'b' || k === 'i' || k === 'k')) { e.preventDefault(); format(k === 'b' ? 'bold' : k === 'i' ? 'italic' : 'link'); }
@@ -659,7 +888,7 @@
   $('tb-find').addEventListener('click', () => { if (findbar.hidden) openFind(); else closeFind(); });
   $('tb-save').addEventListener('click', save);
   $('tb-more').addEventListener('click', e => { e.stopPropagation(); menu.hidden = !menu.hidden; $('tb-more').classList.toggle('on', !menu.hidden); });
-  menu.addEventListener('click', e => { const b = e.target.closest('button[data-action]'); if (b) { closeMenu(); post('action', { name: b.dataset.action }); } });
+  menu.addEventListener('click', e => { const b = e.target.closest('button[data-action]'); if (!b) return; closeMenu(); if (b.dataset.action === 'settings') openSettings(); else post('action', { name: b.dataset.action }); });
   document.addEventListener('click', e => { if (!menu.hidden && !e.target.closest('#menu')) closeMenu(); });
   document.addEventListener('keydown', e => { if (e.key === 'Escape' && !menu.hidden) closeMenu(); });
   window.addEventListener('blur', closeMenu);
@@ -681,8 +910,10 @@
     },
     boot(md, scrollY, extra) {
       extra = extra || {};
+      applySettings(extra.settings);
       if (md === null || md === undefined) { this.start(extra.recents || []); first = false; return; }
-      fileName = extra.name || document.title;
+      untitled = !!extra.untitled;
+      fileName = extra.name || (untitled ? 'Untitled' : document.title);
       $('tb-name').textContent = fileName; $('tb-name').title = extra.path || fileName;
       canEdit = extra.canEdit !== false && !document.body.classList.contains('nochrome');
       document.body.classList.toggle('readonly', !canEdit);
@@ -691,7 +922,8 @@
       document.querySelector('.seg button[data-mode="read"]').classList.add('on');
       loadDisk(md);
       first = false;
-      if (extra.startMode) setMode(extra.startMode === 'edit' || extra.startMode === 'split' ? extra.startMode : editLayout);
+      const startMode = extra.startMode || (settings.defaultMode === 'split' || settings.defaultMode === 'edit' ? settings.defaultMode : '');
+      if (startMode && canEdit) setMode(startMode === 'edit' || startMode === 'split' ? startMode : editLayout);
       else if (scrollY > 0) requestAnimationFrame(() => window.scrollTo(0, scrollY));
     },
     setMode(m) { setMode(m); return mode; },
@@ -704,6 +936,23 @@
       else showBanner('Could not save' + (message ? ': ' + message : '.'), [['Dismiss', hideBanner]], true);
     },
     isDirty: () => dirty,
+    applySettings,
+    openSettings,
+    insertImage,
+    imageSaved(id, path, error) {            // the host stored a pasted image; put the link where the caret is
+      if (error || !path) { showBanner('Could not add the image' + (error ? ': ' + error : '.'), [['Dismiss', hideBanner]], true); return; }
+      if (mode === 'read') setMode(editLayout);
+      const link = `![](${encodeURI(path).replace(/\(/g, '%28').replace(/\)/g, '%29')})`;
+      edit(editor.selectionStart, editor.selectionEnd, link);
+    },
+    setNotes(list) { notes = Array.isArray(list) ? list : []; updateComplete(); },
+    updateAvailable(version) {
+      showBanner(`mdview ${version} is available.`, [
+        ['See what’s new', () => { post('action', { name: 'openRelease' }); hideBanner(); }],
+        ['Skip this version', () => { post('action', { name: 'skipUpdate' }); hideBanner(); }],
+        ['Later', hideBanner]
+      ]);
+    },
     getText: () => toDisk(currentText()),
     setExporting(on) { flushRender(); document.body.classList.toggle('exporting', !!on); return true; },
     start(recents) {
@@ -730,6 +979,7 @@
       clone.querySelectorAll('mark.hit').forEach(m => m.replaceWith(document.createTextNode(m.textContent)));
       clone.querySelectorAll('button.copy').forEach(b => b.remove());
       clone.querySelectorAll('[data-line]').forEach(el => el.removeAttribute('data-line'));
+      clone.querySelectorAll('input[type=checkbox]').forEach(b => b.setAttribute('disabled', ''));
       return { html: clone.innerHTML, title: document.title, math: !!clone.querySelector('.katex'), dark: isDark() };
     }
   };

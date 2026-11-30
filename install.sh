@@ -161,6 +161,7 @@ install_linux() {
   rm -rf "$LIB/Resources" "$LIB/linux"
   cp -R "$SRC/Resources" "$LIB/Resources"
   cp -R "$SRC/linux" "$LIB/linux"
+  cp "$SRC/VERSION" "$LIB/VERSION" 2>/dev/null || true
   cp "$SRC/icon/mdview-256.png" "$ICONS/256x256/apps/mdview.png"
   sed "s|@LIB@|$LIB|g" "$SRC/linux/mdview.desktop" > "$APPS/mdview.desktop"
   install_cli_wrapper "#!/bin/sh

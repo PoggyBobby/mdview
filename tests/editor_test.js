@@ -1,7 +1,7 @@
 /* Editor checks, run inside the real page:
      MDVIEW_SNAPSHOT_JS="$(cat tests/editor_test.js)" mdview --snapshot out.png copy-of-samples/Sample.md
    Results come back on stderr as "page error: EDITOR-TEST ..." lines; the last step saves the file,
-   so run it on a copy and check the copy for the SAVED-BY-TEST marker. */
+   so run it on a copy and check the copy for the SAVED-BY-TEST marker. It also stores one small PNG beside that copy. */
 (function () {
   const ed = document.getElementById('editor'), fails = [];
   const report = m => webkit.messageHandlers.mdv.postMessage({ type: 'error', message: 'EDITOR-TEST ' + m });
@@ -42,7 +42,49 @@
     set('ab', 1); key('Tab'); eq('tab inserts spaces', ed.value, 'a    b');
     set('x\ny', 0, 3); key('Tab'); eq('tab indents selection', ed.value, '    x\n    y');
 
-    set(original.replace(/\r\n/g, '\n') + '\nSAVED-BY-TEST\n', 0); ed.dispatchEvent(new Event('input', { bubbles: true }));
+    // source view: one coloured element per line, exactly under the textarea
+    const hl = document.getElementById('hl'), input = () => ed.dispatchEvent(new Event('input', { bubbles: true }));
+    set('# Title\n\n**b** and `c`\n```js\nlet x\n```\nafter', 0); input();
+    eq('one element per line', hl.children.length, 7);
+    eq('text matches the textarea', Array.from(hl.children).map(l => l.textContent).join('\n'), ed.value);
+    eq('heading coloured', !!hl.children[0].querySelector('.t-h'), true);
+    eq('bold and code coloured', !!hl.children[2].querySelector('.t-b') && !!hl.children[2].querySelector('.t-code'), true);
+    eq('fenced code coloured', !!hl.children[4].querySelector('.t-code'), true);
+    eq('line after the fence is plain', !!hl.children[6].querySelector('.t-code'), false);
+    set('# Title\n\n**b** and `c`\n```js\nlet x\nstill code\nafter', 0); input();
+    eq('removing the closing fence recolours what follows', !!hl.children[6].querySelector('.t-code'), true);
+    eq('layers are the same height', Math.abs(ed.offsetHeight - hl.offsetHeight) <= 1, true);
+    MDV.applySettings({ editorFontSize: 18, highlight: false });
+    eq('text size setting applies to both layers', getComputedStyle(ed).fontSize + getComputedStyle(hl).fontSize, '18px18px');
+    eq('colouring can be turned off', hl.querySelectorAll('span').length, 0);
+    MDV.applySettings({ editorFontSize: 14, highlight: true });
+    eq('and back on', !!hl.children[0].querySelector('.t-h'), true);
+
+    // [[wikilink]] completion
+    MDV.setNotes(['Alpha Note', 'Beta']);
+    set('see [[Al', 8); input();
+    eq('completion list opens', document.getElementById('complete').hidden, false);
+    key('Enter'); eq('completion inserts the note', ed.value, 'see [[Alpha Note]]');
+    eq('completion list closes', document.getElementById('complete').hidden, true);
+
+    // task boxes in the preview write back to the source
+    set('- [ ] one\n- [x] two\n', 0); input(); MDV.setMode('split');
+    const boxes = document.querySelectorAll('#content input[type=checkbox]');
+    eq('task boxes are live', boxes.length === 2 && !boxes[0].disabled, true);
+    boxes[0].click(); eq('ticking a box edits the source', ed.value, '- [x] one\n- [x] two\n');
+    document.querySelectorAll('#content input[type=checkbox]')[1].click();      // straight away, before the preview has caught up
+    eq('unticking too', ed.value, '- [x] one\n- [ ] two\n');
+    MDV.setMode('edit');
+
+    // the file changes on disk under unsaved edits
+    const banner = document.getElementById('banner'), press = label => Array.from(banner.querySelectorAll('button')).find(b => b.textContent === label).click();
+    MDV.fileChanged('from disk\n');
+    eq('conflict is announced', banner.hidden, false);
+    press('Keep my version'); eq('keep: edits stay', ed.value === '- [x] one\n- [ ] two\n' && MDV.isDirty() && banner.hidden, true);
+    MDV.fileChanged('from disk 2\n'); press('Reload from disk');
+    eq('reload: disk wins', ed.value === 'from disk 2\n' && !MDV.isDirty() && banner.hidden, true);
+
+    set(original.replace(/\r\n/g, '\n') + '\nSAVED-BY-TEST\n', 0); input();
     eq('dirty after typing', MDV.isDirty(), true);
     MDV.save();
     setTimeout(() => {
@@ -50,8 +92,15 @@
       MDV.fileChanged(MDV.getText() + 'external\n');
       eq('external change adopted when clean', ed.value.endsWith('external\n'), true);
       eq('preview has line anchors', document.querySelectorAll('#content > [data-line]').length > 5, true);
-      MDV.setMode('split');
-      report(fails.length ? 'FAIL ' + fails.join(' | ') : 'PASS');
+      // a pasted image is stored next to the file and linked (1x1 PNG)
+      const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='), c => c.charCodeAt(0));
+      ed.setSelectionRange(ed.value.length, ed.value.length);
+      MDV.insertImage(new File([png], 'image.png', { type: 'image/png' }));
+      setTimeout(() => {
+        eq('pasted image is linked', /!\[\]\([^)]+\.png\)$/.test(ed.value), true);
+        MDV.setMode('split');
+        report(fails.length ? 'FAIL ' + fails.join(' | ') : 'PASS');
+      }, 700);
     }, 400);
   } catch (e) { report('FAIL threw ' + (e && e.stack || e)); }
 })();

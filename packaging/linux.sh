@@ -20,7 +20,7 @@ if command -v dpkg-deb >/dev/null 2>&1; then
   D=dist/linux/deb
   mkdir -p "$D/DEBIAN" "$D/usr/share/mdview" "$D/usr/bin" "$D/usr/share/applications" \
            "$D/usr/share/icons/hicolor/256x256/apps" "$D/usr/share/doc/mdview"
-  cp -R Resources linux "$D/usr/share/mdview/"
+  cp -R Resources linux VERSION "$D/usr/share/mdview/"
   find "$D" -name '__pycache__' -prune -exec rm -rf {} +
   rm -f "$D/usr/share/mdview/linux/mdview.desktop"
   cp icon/mdview-256.png "$D/usr/share/icons/hicolor/256x256/apps/mdview.png"

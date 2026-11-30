@@ -4,6 +4,7 @@
 Shares Resources/ (page template, runtime and vendor libraries) with the macOS app.
 Usage: mdview [file.md ...]
        mdview --snapshot OUT file.md   render to OUT (.png, .pdf or .html) and exit
+       mdview --self-test DIR          check the save, close and quit dialogs using files in DIR, then exit
        mdview --set-default            make mdview the default app for text/markdown
        mdview --which                  print the current default app for text/markdown
 """
@@ -14,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -57,6 +59,13 @@ def find_resources():
 
 
 RES = find_resources()
+try:
+    VERSION = (RES.parent / 'VERSION').read_text().strip()
+except OSError:
+    VERSION = ''
+RELEASES_API = 'https://api.github.com/repos/PoggyBobby/mdview/releases/latest'
+RELEASES_PAGE = 'https://github.com/PoggyBobby/mdview/releases/latest'
+SELF_TEST = False
 SHELL = (RES / 'viewer.html').read_text(encoding='utf-8')
 _m = re.search(r'<style>(.*?)</style>', SHELL, re.S)
 PAGE_CSS = _m.group(1) if _m else ''
@@ -160,6 +169,12 @@ class Roots:
         return Path(hit) if hit else None
 
     @classmethod
+    def note_files(cls, root):
+        """Paths of the Markdown notes under root, for [[wikilink]] completion."""
+        cls.resolve('', root)                               # builds or reuses the index
+        return [p for p in cls._index.get(str(root), (0, {}))[1].values() if Path(p).suffix.lower() in MD_EXT]
+
+    @classmethod
     def resolve_wikilink(cls, target, from_file):
         t = target.strip()
         if not t:
@@ -250,6 +265,26 @@ class Prefs:
     def set(cls, key, value):
         cls.data[key] = value
         cls.save()
+
+    @classmethod
+    def settings(cls):
+        """Everything the Settings sheet in the page shows."""
+        g = cls.data.get
+        return {'appearance': g('appearance', 'system'), 'defaultMode': g('defaultMode', 'read'),
+                'editorFontSize': g('editorFontSize', 14), 'highlight': g('highlight', True), 'spellcheck': g('spellcheck', True),
+                'imageFolder': g('imageFolder', ''), 'externalEditor': g('editor', '') or '',
+                'checkUpdates': g('checkUpdates', True), 'version': VERSION, 'canMakeDefault': True}
+
+    @classmethod
+    def set_setting(cls, key, value):
+        """Store one setting changed in the page. Unknown keys and wrong types are ignored."""
+        ok = ((key == 'appearance' and value in ('system', 'light', 'dark')) or
+              (key == 'defaultMode' and value in ('read', 'split', 'edit')) or
+              (key == 'editorFontSize' and isinstance(value, (int, float)) and 10 <= value <= 28) or
+              (key in ('highlight', 'spellcheck', 'checkUpdates') and isinstance(value, bool)) or
+              (key in ('imageFolder', 'externalEditor') and isinstance(value, str)))
+        if ok:
+            cls.set('editor' if key == 'externalEditor' else key, int(value) if key == 'editorFontSize' else value)
 
     @classmethod
     def scroll_for(cls, path):
@@ -353,8 +388,8 @@ window.addEventListener('unhandledrejection', e => { try { webkit.messageHandler
 
 
 class DocumentWindow(Gtk.ApplicationWindow):
-    def __init__(self, app, path=None, anchor=None, start_mode=None):
-        super().__init__(application=app, title=Path(path).name if path else APP_NAME)
+    def __init__(self, app, path=None, anchor=None, start_mode=None, untitled=False):
+        super().__init__(application=app, title=Path(path).name if path else ('Untitled' if untitled else APP_NAME))
         self.app = app
         self.path = Path(path).resolve() if path else None
         self.root = Roots.root_for(self.path) if self.path else None
@@ -364,10 +399,13 @@ class DocumentWindow(Gtk.ApplicationWindow):
         self.last_render_ms = -1
         self.exporting = False
         self.dirty = False
+        self.untitled = bool(untitled) and not path      # a new document that has not been saved anywhere yet
+        self.encoding = 'utf-8'
+        self.mode = 'read'
         self.readable = True
         self.start_mode = start_mode
         self.close_confirmed = False
-        self.doc_title = Path(path).name if path else APP_NAME
+        self.doc_title = Path(path).name if path else ('Untitled' if self.untitled else APP_NAME)
         self.snapshot_path = None
         self._refresh_id = None
         self._initial = True
@@ -407,7 +445,7 @@ class DocumentWindow(Gtk.ApplicationWindow):
                          ('reload', lambda *a: self.refresh(force=True)), ('external-editor', lambda *a: self.edit()),
                          ('save', lambda *a: self.js('MDV.save()')), ('toggle-edit', lambda *a: self.js('MDV.toggleEdit()')),
                          ('mode-read', lambda *a: self.js("MDV.setMode('read')")), ('mode-split', lambda *a: self.js("MDV.setMode('split')")),
-                         ('mode-edit', lambda *a: self.js("MDV.setMode('edit')")),
+                         ('mode-edit', lambda *a: self.js("MDV.setMode('edit')")), ('settings', lambda *a: self.js('MDV.openSettings()')),
                          ('export-html', lambda *a: self.export_html()), ('export-pdf', lambda *a: self.export_pdf()),
                          ('print', lambda *a: self.print_doc()), ('reveal', lambda *a: self.reveal())]:
             action = Gio.SimpleAction.new(name, None)
@@ -424,12 +462,17 @@ class DocumentWindow(Gtk.ApplicationWindow):
 
     # ----- loading
     def read_markdown(self):
+        # Remember how the file was encoded, so saving writes it back the same way.
         try:
-            return self.path.read_text(encoding='utf-8')
-        except UnicodeDecodeError:
-            return self.path.read_text(encoding='latin-1')
+            data = self.path.read_bytes()
         except OSError:
             return None
+        try:
+            self.encoding = 'utf-8'
+            return data.decode('utf-8')
+        except UnicodeDecodeError:
+            self.encoding = 'latin-1'
+            return data.decode('latin-1')
 
     def load(self):
         self.loaded = False
@@ -440,14 +483,18 @@ class DocumentWindow(Gtk.ApplicationWindow):
             if md is None:
                 md = f'> **MDView:** could not read `{self.path}`.'
             self.last_content = md
-            options = {'canEdit': self.readable, 'editLayout': Prefs.get('editLayout', 'split')}
+            options = {'canEdit': self.readable, 'editLayout': Prefs.get('editLayout', 'split'), 'settings': Prefs.settings()}
             if self.start_mode and self.readable:
                 options['startMode'] = self.start_mode
                 self.start_mode = None
             self.webview.load_html(page_html(md, self.path, Prefs.scroll_for(self.path), Prefs.get('tocOpen', False), options=options),
                                    base_url(self.path))
+        elif self.untitled:
+            layout = Prefs.get('editLayout', 'split')
+            options = {'untitled': True, 'editLayout': layout, 'startMode': layout, 'settings': Prefs.settings()}
+            self.webview.load_html(page_html('', None, options=options), START_BASE)
         else:
-            self.webview.load_html(page_html(None, None, 0, False, self.app.recent_entries()), START_BASE)
+            self.webview.load_html(page_html(None, None, 0, False, self.app.recent_entries(), {'settings': Prefs.settings()}), START_BASE)
 
     def refresh(self, force=False):
         if not self.path:
@@ -470,9 +517,14 @@ class DocumentWindow(Gtk.ApplicationWindow):
     def write(self, text):
         """Write the editor's text to the file. Returns None on success, or the reason it failed."""
         tmp = self.path.with_name('.' + self.path.name + '.mdview-tmp')
+        try:        # same encoding the file was read in; if the text no longer fits it, UTF-8
+            data = text.encode(self.encoding)
+        except UnicodeEncodeError:
+            self.encoding = 'utf-8'
+            data = text.encode('utf-8')
         try:
-            with open(tmp, 'w', encoding='utf-8', newline='') as f:
-                f.write(text)
+            with open(tmp, 'wb') as f:
+                f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
             try:
@@ -489,19 +541,86 @@ class DocumentWindow(Gtk.ApplicationWindow):
         self.last_content = text
         return None
 
+    @staticmethod
+    def suggested_name(text):
+        """A file name suggested from the first line of an untitled document."""
+        first = next((line for line in text.splitlines() if line.strip()), '')
+        cleaned = re.sub(r'[/:\\?%*|"<>]', ' ', re.sub(r'^[#>\-*+\s]+', '', first)).strip()
+        return (cleaned[:60] or 'Untitled') + '.md'
+
+    def save_untitled(self, text):
+        """Untitled documents: ask where to put the file and write it. Returns its path, or None if cancelled."""
+        out = os.environ.get('MDVIEW_TEST_SAVE_PATH')      # self-test: no dialog
+        if not out:
+            dialog = Gtk.FileChooserNative.new('Save', self, Gtk.FileChooserAction.SAVE, 'Save', 'Cancel')
+            dialog.set_do_overwrite_confirmation(True)
+            dialog.set_current_name(self.suggested_name(text))
+            out = dialog.get_filename() if dialog.run() == Gtk.ResponseType.ACCEPT else None
+            dialog.destroy()
+        if not out:
+            return None
+        try:
+            Path(out).write_bytes(text.encode('utf-8'))
+        except OSError as e:
+            self.show_error('The document could not be saved.', e.strerror or str(e))
+            return None
+        return Path(out)
+
+    def save_image(self, body):
+        """Store a pasted or dropped image next to the document and tell the page what to link to."""
+        import base64
+        ident = int(body.get('id') or 0)
+
+        def reply(path, error=''):
+            self.js(f'MDV.imageSaved({ident}, {js_string(path)}, {js_string(error)})')
+        if not self.path:
+            return reply('', 'save the document first')
+        try:
+            data = base64.b64decode(body.get('data') or '')
+        except Exception:
+            data = b''
+        if not data:
+            return reply('', 'the image was empty')
+        folder = str(Prefs.get('imageFolder', '') or '').strip('/ ')
+        if '..' in folder.split('/'):
+            return reply('', 'the image folder must be inside the note’s folder')
+        target = self.path.parent / folder if folder else self.path.parent
+        given = Path(str(body.get('name') or ''))
+        by_mime = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/svg+xml': 'svg',
+                   'image/heic': 'heic', 'image/tiff': 'tiff', 'image/bmp': 'bmp', 'image/avif': 'avif'}
+        ext = by_mime.get(body.get('mime') or '') or (given.suffix.lstrip('.').lower() or 'png')
+        stem = re.sub(r'[/:\\?%*|"<>]', '-', given.stem)
+        if not stem or stem.lower() in ('image', 'pasted image', 'unknown'):
+            stem = self.path.stem + '-' + time.strftime('%Y%m%d-%H%M%S')
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            name, n = f'{stem}.{ext}', 2
+            while (target / name).exists():
+                name, n = f'{stem}-{n}.{ext}', n + 1
+            (target / name).write_bytes(data)
+        except OSError as e:
+            return reply('', e.strerror or str(e))
+        reply(f'{folder}/{name}' if folder else name)
+
+    def apply_settings(self):
+        if self.loaded:
+            self.js('MDV.applySettings(' + json.dumps(Prefs.settings()).replace('</', '<\\/') + ')')
+
     def update_title(self):
+        if self.close_confirmed or not self.get_realized():      # a late message from a window that is going away
+            return
         title = ('• ' if self.dirty else '') + self.doc_title
         self.header.set_title(title)
         self.set_title(title)
 
     def confirm_close(self, done):
         """Save / Cancel / Close without saving. Calls done(True) when the window may go away."""
-        if not self.dirty or not self.path:
+        if not self.dirty or not (self.path or self.untitled):
             done(True)
             return
         self.present()
         dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
-                                   text=f'Save changes to “{self.path.name}” before closing?')
+                                   text=f'Save changes to “{self.path.name if self.path else "Untitled"}” before closing?')
         dialog.format_secondary_text('Your changes will be lost if you don’t save them.')
         dialog.add_button('Close Without Saving', Gtk.ResponseType.NO)
         dialog.add_button('Cancel', Gtk.ResponseType.CANCEL)
@@ -514,6 +633,11 @@ class DocumentWindow(Gtk.ApplicationWindow):
         elif response == Gtk.ResponseType.YES:
             def got(value):
                 text = value.to_string() if value is not None and value.is_string() else None
+                if self.untitled and text is not None:
+                    saved = self.save_untitled(text) is not None
+                    self.dirty = self.dirty and not saved
+                    done(saved)
+                    return
                 failure = 'could not read the editor' if text is None else self.write(text)
                 if failure:
                     self.show_error('The document could not be saved.', failure)
@@ -618,6 +742,21 @@ class DocumentWindow(Gtk.ApplicationWindow):
                 self.app.handle_link(target.as_uri(), self)
         elif t == 'copy':
             Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(body.get('text', ''), -1)
+        elif t == 'save' and self.untitled and isinstance(body.get('text'), str):
+            out = self.save_untitled(body['text'])           # first save: pick a place, then carry on in a window for that file
+            if out:
+                self.close_confirmed = True
+                self.app.open_path(out, start_mode=None if self.mode == 'read' else self.mode, replacing=self)
+        elif t == 'mode':
+            self.mode = body.get('mode') or 'read'
+        elif t == 'setting':
+            Prefs.set_setting(body.get('key'), body.get('value'))
+            self.app.settings_changed()
+        elif t == 'image':
+            self.save_image(body)
+        elif t == 'notes' and self.root:
+            names = sorted({Path(p).stem for p in Roots.note_files(self.root)}, key=str.lower)[:5000]
+            self.js('MDV.setNotes(' + json.dumps(names).replace('</', '<\\/') + ')')
         elif t == 'save' and self.path and isinstance(body.get('text'), str):
             failure = self.write(body['text'])
             self.js('MDV.saved(' + ('true' if failure is None else 'false') + ', ' + js_string(failure or '') + ')')
@@ -642,6 +781,9 @@ class DocumentWindow(Gtk.ApplicationWindow):
 
     def perform(self, name):
         actions = {'new': lambda: self.app.new_document(self), 'open': lambda: self.app.open_dialog(self),
+                   'makeDefault': self.app.make_default, 'checkUpdates': lambda: self.app.check_updates(manual=True),
+                   'openRelease': lambda: Gio.AppInfo.launch_default_for_uri(RELEASES_PAGE, None),
+                   'skipUpdate': lambda: Prefs.set('skippedVersion', self.app.available_update),
                    'exportHTML': self.export_html, 'exportPDF': self.export_pdf, 'print': self.print_doc,
                    'externalEditor': self.edit, 'reveal': self.reveal,
                    'copyPath': lambda: self.path and Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(str(self.path), -1)}
@@ -794,7 +936,7 @@ class App(Gtk.Application):
                              'win.find': ['<Primary>f'], 'win.find-next': ['<Primary>g'], 'win.find-prev': ['<Primary><Shift>g'],
                              'win.outline': ['<Primary><Shift>o'], 'win.reload': ['<Primary>r', 'F5'], 'win.external-editor': ['<Primary><Alt>e'],
                              'win.save': ['<Primary>s'], 'win.toggle-edit': ['<Primary>e'], 'win.mode-read': ['<Primary>1'],
-                             'win.mode-split': ['<Primary>2'], 'win.mode-edit': ['<Primary>3'],
+                             'win.mode-split': ['<Primary>2'], 'win.mode-edit': ['<Primary>3'], 'win.settings': ['<Primary>comma'],
                              'win.export-html': ['<Primary><Shift>e'], 'win.export-pdf': ['<Primary><Shift>p'],
                              'win.print': ['<Primary>p'], 'win.reveal': ['<Primary><Alt>r']}.items():
             self.set_accels_for_action(action, keys)
@@ -802,7 +944,7 @@ class App(Gtk.Application):
     def menu_model(self):
         menu = Gio.Menu()
         s1 = Gio.Menu()
-        s1.append('New…', 'app.new'); s1.append('Open…', 'app.open'); s1.append('New Window', 'app.new-window')
+        s1.append('New', 'app.new'); s1.append('Open…', 'app.open'); s1.append('New Window', 'app.new-window')
         s1.append('Save', 'win.save'); s1.append('Reload', 'win.reload')
         s1.append('Open in External Editor', 'win.external-editor'); s1.append('Show in Files', 'win.reveal')
         menu.append_section(None, s1)
@@ -820,14 +962,71 @@ class App(Gtk.Application):
         s4 = Gio.Menu()
         s4.append('Export as HTML…', 'win.export-html'); s4.append('Export as PDF…', 'win.export-pdf'); s4.append('Print…', 'win.print')
         menu.append_section(None, s4)
-        s5 = Gio.Menu(); s5.append('Quit', 'app.quit')
+        s5 = Gio.Menu(); s5.append('Settings…', 'win.settings'); s5.append('Quit', 'app.quit')
         menu.append_section(None, s5)
         return menu
 
     def on_appearance(self, action, value):
-        action.set_state(value)
         Prefs.set('appearance', value.get_string())
+        self.settings_changed()
+
+    def settings_changed(self):
         apply_appearance()
+        action = self.lookup_action('appearance')
+        if action:
+            action.set_state(GLib.Variant('s', Prefs.get('appearance', 'system')))
+        for w in self.documents():
+            w.apply_settings()
+
+    def make_default(self):
+        for mime in ('text/markdown', 'text/x-markdown'):
+            subprocess.run(['xdg-mime', 'default', DESKTOP_ID, mime], check=False)
+
+    # ----- update check
+    available_update = None
+
+    def check_updates(self, manual=False):
+        """Ask GitHub for the latest release, at most once a day unless asked to. Sends only the app name and version."""
+        if not VERSION:
+            return
+        now = time.time()
+        if not manual and (not Prefs.get('checkUpdates', True) or now - float(Prefs.get('lastUpdateCheck', 0)) < 86400):
+            return
+        Prefs.set('lastUpdateCheck', now)
+
+        def work():
+            latest, error = None, ''
+            try:
+                import urllib.request
+                req = urllib.request.Request(RELEASES_API, headers={'User-Agent': f'mdview/{VERSION}', 'Accept': 'application/vnd.github+json'})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    latest = str(json.load(r).get('tag_name') or '').lstrip('v') or None
+            except Exception as e:
+                error = str(e)
+            GLib.idle_add(self.update_checked, latest, manual, error)
+        threading.Thread(target=work, daemon=True).start()
+
+    @staticmethod
+    def version_key(v):
+        return [int(x) if x.isdigit() else 0 for x in re.split(r'[.-]', v)]
+
+    def update_checked(self, latest, manual, error):
+        if DEBUG:
+            print('update check: latest', latest, 'running', VERSION, file=sys.stderr)
+        docs = self.documents()
+        front = self.get_active_window() if isinstance(self.get_active_window(), DocumentWindow) else (docs[0] if docs else None)
+        if latest and self.version_key(latest) > self.version_key(VERSION):
+            self.available_update = latest
+            if front and (manual or latest != Prefs.get('skippedVersion')):
+                front.js('MDV.updateAvailable(' + js_string(latest) + ')')
+        elif manual and front:
+            dialog = Gtk.MessageDialog(transient_for=front, modal=True, message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.CLOSE,
+                                       text=f'mdview {VERSION} is the latest version.' if latest else 'Could not check for updates.')
+            if not latest:
+                dialog.format_secondary_text(error or 'GitHub did not answer.')
+            dialog.run()
+            dialog.destroy()
+        return False
 
     def zoom(self, delta):
         z = 1.0 if delta is None else max(0.5, min(3.0, round(float(Prefs.get('zoom', 1.0)) + delta, 1)))
@@ -839,10 +1038,14 @@ class App(Gtk.Application):
     def do_activate(self):
         if not self.get_windows():
             self.new_window()
+        if not self.snapshot and not SELF_TEST:
+            self.check_updates()
 
     def do_open(self, files, n, hint):
         for f in files:
             self.open_path(f.get_path())
+        if not self.snapshot and not SELF_TEST:
+            self.check_updates()
 
     def new_window(self):
         w = DocumentWindow(self)
@@ -873,30 +1076,16 @@ class App(Gtk.Application):
             w.confirm_close(done)
         step()
 
-    def new_document(self, parent):
-        """New document: pick where it lives, create it, and open it ready to type."""
-        dialog = Gtk.FileChooserNative.new('New Markdown File', parent, Gtk.FileChooserAction.SAVE, 'Create', 'Cancel')
-        dialog.set_do_overwrite_confirmation(True)
-        dialog.set_current_name('Untitled.md')
-        if isinstance(parent, DocumentWindow) and parent.path:
-            dialog.set_current_folder(str(parent.path.parent))
-        out = dialog.get_filename() if dialog.run() == Gtk.ResponseType.ACCEPT else None
-        dialog.destroy()
-        if not out:
-            return
-        try:
-            Path(out).write_text('', encoding='utf-8')
-        except OSError as e:
-            Gdk.beep()
-            print('mdview: cannot create', out, e, file=sys.stderr)
-            return
-        for w in self.documents():
-            if w.path == Path(out).resolve():
-                w.close_confirmed = True
-                w.close()
-        self.open_path(out, start_mode='edit')
+    def new_document(self, parent=None):
+        """New document: an untitled window, ready to type. It gets a file the first time it is saved."""
+        w = DocumentWindow(self, untitled=True)
+        start = next((d for d in self.documents() if d.path is None and not d.untitled), None)
+        w.present()
+        if start is not None:
+            start.destroy()
+        return w
 
-    def open_path(self, path, anchor=None, start_mode=None):
+    def open_path(self, path, anchor=None, start_mode=None, replacing=None):
         p = Path(path).expanduser()
         if not p.is_file():
             Gdk.beep()
@@ -908,7 +1097,7 @@ class App(Gtk.Application):
                 if anchor:
                     w.js('MDV.scrollToHeading(' + js_string(anchor) + ')')
                 return
-        if not self.snapshot:
+        if not self.snapshot and not SELF_TEST:
             try:
                 Gtk.RecentManager.get_default().add_item(p.as_uri())
             except Exception:
@@ -917,10 +1106,11 @@ class App(Gtk.Application):
         if self.snapshot:
             w.snapshot_path = self.snapshot
             w.resize(1000, 2300)
-        start = next((d for d in self.documents() if d.path is None), None)
+        start = replacing or next((d for d in self.documents() if d.path is None and not d.untitled), None)
         w.present()
         if start is not None:
             start.destroy()
+        return w
 
     def recent_entries(self):
         try:
@@ -980,6 +1170,135 @@ class App(Gtk.Application):
             Gdk.beep()
 
 
+# ---------------------------------------------------------------- self-test
+
+def self_test(app, folder):
+    """Open real windows and answer the dialogs that guard unsaved work, checking what ends up on disk."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    original = '# Self test\n'
+    file = folder / 'selftest.md'
+    failures = []
+
+    def check(name, ok):
+        print(('ok   ' if ok else 'FAIL ') + name, flush=True)
+        if not ok:
+            failures.append(name)
+
+    def finish():
+        print('SELF-TEST PASS' if not failures else f'SELF-TEST FAIL ({len(failures)})', flush=True)
+        os._exit(0 if not failures else 1)
+
+    def wait(what, cond, then):
+        deadline = time.time() + 15
+
+        def poll():
+            if cond():
+                then()
+                return False
+            if time.time() > deadline:
+                check('timed out waiting for ' + what, False)
+                finish()
+            return True
+        GLib.timeout_add(50, poll)
+
+    def answer(response):                       # answers the next question dialog as soon as it is up
+        def go():
+            for w in Gtk.Window.list_toplevels():
+                if isinstance(w, Gtk.MessageDialog) and w.get_visible():
+                    w.response(response)
+                    return False
+            return True
+        GLib.timeout_add(100, go)
+
+    def is_open(w):
+        return w in app.documents()
+
+    def type_into(w, text, then):
+        def go():
+            w.js("MDV.setMode('edit'); var e = document.getElementById('editor'); e.value += " + js_string(text) +
+                 "; e.dispatchEvent(new Event('input', { bubbles: true })); true")
+            wait('the window to be marked edited', lambda: w.dirty, then)
+        wait('the page to load', lambda: w.loaded, go)
+
+    def open_edited(path, then):
+        w = app.open_path(path)
+        type_into(w, 'EDITED\n', lambda: then(w))
+
+    def close_flow():
+        file.write_text(original, encoding='utf-8')
+
+        def edited(w):
+            answer(Gtk.ResponseType.CANCEL)
+            w.close()
+            check('Close on an edited document asks; Cancel keeps the window and the edits', is_open(w) and w.dirty)
+            answer(Gtk.ResponseType.NO)
+            w.close()
+
+            def discarded():
+                check('Close Without Saving closes and leaves the file as it was', file.read_text(encoding='utf-8') == original)
+
+                def edited_again(w2):
+                    answer(Gtk.ResponseType.YES)
+                    w2.close()
+
+                    def saved():
+                        check('Save writes the edits, then closes', file.read_text(encoding='utf-8') == original + 'EDITED\n')
+                        encoding_flow()
+                    wait('the window to close', lambda: not is_open(w2), saved)
+                open_edited(file, edited_again)
+            wait('the window to close', lambda: not is_open(w), discarded)
+        open_edited(file, edited)
+
+    def encoding_flow():
+        latin = folder / 'latin1.md'
+        latin.write_bytes('caf\u00e9\n'.encode('latin-1'))
+
+        def edited(w):
+            w.js('MDV.save()')
+
+            def saved():
+                check('A Latin-1 file is saved back as Latin-1', latin.read_bytes() == 'caf\u00e9\nEDITED\n'.encode('latin-1'))
+                w.close()
+                wait('the window to close', lambda: not is_open(w), untitled_flow)
+            wait('the save to land', lambda: not w.dirty, saved)
+        open_edited(latin, edited)
+
+    def untitled_flow():
+        target = folder / 'from-untitled.md'
+        if target.exists():
+            target.unlink()
+        os.environ['MDVIEW_TEST_SAVE_PATH'] = str(target)
+        w = app.new_document()
+
+        def typed():
+            check('An untitled document counts as edited once it has text', w.dirty)
+            w.js('MDV.save()')
+
+            def reopened():
+                check('Saving an untitled document writes the file and reopens it as that file',
+                      target.read_text(encoding='utf-8') == '# Fresh\n' and not is_open(w))
+                del os.environ['MDVIEW_TEST_SAVE_PATH']
+                for d in app.documents():
+                    if d.path == target.resolve():
+                        d.close()
+                quit_flow()
+            wait('the saved file to open', lambda: any(d.path == target.resolve() for d in app.documents()), reopened)
+        type_into(w, '# Fresh\n', typed)
+
+    def quit_flow():
+        file.write_text(original, encoding='utf-8')
+
+        def edited(w):
+            answer(Gtk.ResponseType.CANCEL)
+            app.quit_app()
+            check('Quit with unsaved edits asks; Cancel keeps the app and the edits', is_open(w) and w.dirty)
+            finish()
+        open_edited(file, edited)
+
+    close_flow()
+
+
 # ---------------------------------------------------------------- entry point
 
 def main(argv):
@@ -995,6 +1314,20 @@ def main(argv):
             subprocess.run(['xdg-mime', 'default', DESKTOP_ID, mime], check=False)
         print('Default app for text/markdown is now:', subprocess.run(['xdg-mime', 'query', 'default', 'text/markdown'], capture_output=True, text=True).stdout.strip())
         return 0
+    if '--self-test' in args:
+        i = args.index('--self-test')
+        if i + 1 >= len(args):
+            sys.exit('--self-test needs a folder')
+        global SELF_TEST
+        SELF_TEST = True
+        app = App('self-test')            # its own instance, like a snapshot run
+        app.snapshot = None
+
+        def started(*_):
+            app.hold()
+            GLib.idle_add(lambda: self_test(app, args[i + 1]) and False)
+        app.connect('activate', started)
+        return app.run([argv[0]])
     snapshot = None
     if '--snapshot' in args:
         i = args.index('--snapshot')

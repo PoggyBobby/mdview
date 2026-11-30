@@ -36,7 +36,7 @@ copy_resources() {   # $1 = destination Resources folder
 }
 
 # Application
-compile "$APP/Contents/MacOS/MDView" -module-name MDView Sources/Shared/Core.swift Sources/App/main.swift
+compile "$APP/Contents/MacOS/MDView" -module-name MDView Sources/Shared/Core.swift Sources/App/SelfTest.swift Sources/App/main.swift
 cp Info.plist "$APP/Contents/"; stamp "$APP/Contents/Info.plist"
 copy_resources "$APP/Contents/Resources"
 cp icon/MDView.icns "$APP/Contents/Resources/"

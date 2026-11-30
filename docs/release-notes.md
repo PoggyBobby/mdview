@@ -1,19 +1,19 @@
-mdview is now an editor as well as a viewer.
-
 ## New
 
-- **Toolbar** on every document: outline, Read / Split / Edit, Save, find, and a menu for new file, open, export and print.
-- **Built-in editor** with a live preview. Split shows source and preview side by side; Edit gives the source the whole window. The preview follows the cursor.
-- **Formatting bar and shortcuts** for headings, bold, italic, strikethrough, code, links, lists, task lists, quotes, code blocks, tables and dividers.
-- **Smart lists**: Enter continues lists, task lists and quotes; Tab and Shift+Tab indent.
-- **Safe saving**: one-step writes that keep line endings, an unsaved-changes prompt on close and quit, and a reload-or-keep choice when the file changes on disk under unsaved edits.
-- **New file** from the start page, the toolbar menu, or Cmd/Ctrl+N.
-- **Packages**: a universal macOS app (`.dmg`, `.zip`), a `.deb` and a tarball. The install command now downloads the released Mac app, so it no longer needs the Xcode Command Line Tools.
+- **Colored source.** The editor colors headings, emphasis, links, code, front matter and list markers as you type.
+- **Untitled documents.** New opens a window you can type in straight away; the first save asks where to put it and suggests a name from the first line.
+- **Task boxes you can tick** in the preview. The `[ ]` in the file flips, and in Read mode the tick is saved at once.
+- **Paste or drop images** into the editor. They are stored beside the note, or in a folder you set, and linked at the cursor.
+- **Wikilink completion.** Type `[[` to pick from the notes in the vault.
+- **Settings** (Cmd/Ctrl+,): appearance, the mode files open in, editor text size, source coloring, spell check, image folder, external editor, update check.
+- **Update check.** Once a day mdview asks GitHub whether there is a newer release and shows a banner if so. The request carries only the app name and version. It is on by default; turn it off in Settings and mdview never connects to anything.
+- **Homebrew**: `brew install --cask poggybobby/mdview/mdview`.
 
 ## Changed
 
-- Cmd/Ctrl+E now switches between reading and editing. Opening the file in another editor moved to Option+Cmd+E / Ctrl+Alt+E.
-- Cmd/Ctrl+N creates a new file. New Window is Shift+Cmd+N / Ctrl+Shift+N.
+- Saving keeps the file's encoding: a Latin-1 file stays Latin-1 instead of becoming UTF-8.
+- The macOS release is a `.zip` only; the `.dmg` is gone.
+- The close, quit and first-save dialogs are now covered by an automated self-test on both platforms (`mdview --self-test DIR`).
 
 ## Install
 
@@ -21,4 +21,4 @@ mdview is now an editor as well as a viewer.
 curl -fsSL https://raw.githubusercontent.com/PoggyBobby/mdview/main/install.sh | sh
 ```
 
-The macOS app is signed ad hoc, not notarized. If you download the `.dmg` or `.zip` in a browser, allow the app under System Settings > Privacy & Security > Open Anyway the first time, or use the install command above.
+The macOS app is signed ad hoc, not notarized. If you download the `.zip` in a browser, allow the app under System Settings > Privacy & Security > Open Anyway the first time, or use the install command or Homebrew.
