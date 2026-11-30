@@ -19,7 +19,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
     func preparePreviewOfFile(at url: URL, completionHandler handler: @escaping (Error?) -> Void) {
         let md = (try? String(contentsOf: url, encoding: .utf8)) ?? (try? String(contentsOf: url, encoding: .isoLatin1)) ?? ""
         Roots.allow(Roots.root(for: url))
-        webView.loadHTMLString(Template.html(markdown: md, fileURL: url, scrollY: 0, tocOpen: false), baseURL: Template.baseURL(for: url))
+        webView.loadHTMLString(Template.html(markdown: md, fileURL: url, scrollY: 0, tocOpen: false, chrome: false), baseURL: Template.baseURL(for: url))
         handler(nil)
     }
 }

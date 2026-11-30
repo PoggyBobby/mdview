@@ -5,21 +5,26 @@
 #
 # Options (after "sh -s --" when piping):
 #   --no-default   install without making mdview the default app for Markdown
+#   --build        macOS: build from source instead of downloading the released app
 #   --uninstall    remove mdview
 #
-# macOS: builds the native app with the Xcode Command Line Tools and installs /Applications/MDView.app.
+# macOS: installs /Applications/MDView.app from the latest release (or builds it with the Xcode Command
+#        Line Tools when run from a checkout, with --build, or when no release can be downloaded).
 # Linux: installs the GTK/WebKitGTK edition under ~/.local (override with MDVIEW_PREFIX).
 set -eu
 
 REPO_URL="https://github.com/PoggyBobby/mdview"
 TARBALL="$REPO_URL/archive/refs/heads/main.tar.gz"
+RELEASE_ZIP="$REPO_URL/releases/latest/download/MDView-macos.zip"
 SET_DEFAULT=1
 UNINSTALL=0
+FROM_SOURCE=0
 for a in "$@"; do
   case "$a" in
     --no-default) SET_DEFAULT=0 ;;
     --uninstall) UNINSTALL=1 ;;
-    -h|--help) sed -n '2,12p' "$0" 2>/dev/null || echo "usage: install.sh [--no-default] [--uninstall]"; exit 0 ;;
+    --build) FROM_SOURCE=1 ;;
+    -h|--help) sed -n '2,14p' "$0" 2>/dev/null || echo "usage: install.sh [--no-default] [--build] [--uninstall]"; exit 0 ;;
     *) echo "unknown option: $a" >&2; exit 2 ;;
   esac
 done
@@ -27,12 +32,16 @@ done
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 need() { command -v "$1" >/dev/null 2>&1; }
 
-# The checkout that contains this script, or a fresh download of the main branch.
-src_dir() {
+# The checkout (or unpacked release) that contains this script, if any.
+local_src() {
   d=$(cd "$(dirname "$0")" 2>/dev/null && pwd || true)
-  if [ -n "$d" ] && [ -f "$d/build.sh" ] && [ -f "$d/linux/mdview.py" ]; then
-    echo "$d"; return
-  fi
+  if [ -n "$d" ] && [ -f "$d/build.sh" ] && [ -f "$d/linux/mdview.py" ]; then echo "$d"; fi
+}
+
+# That checkout, or a fresh download of the main branch.
+src_dir() {
+  d=$(local_src)
+  if [ -n "$d" ]; then echo "$d"; return; fi
   tmp=$(mktemp -d)
   say "Downloading mdview..." >&2
   curl -fsSL "$TARBALL" | tar -xz -C "$tmp"
@@ -50,15 +59,44 @@ install_cli_wrapper() {   # $1 = wrapper body
 }
 
 # ------------------------------------------------------------------ macOS
-install_macos() {
+DEST=/Applications/MDView.app
+
+# Download the released app and put it in /Applications. Returns non-zero if anything is off, so the caller can build instead.
+install_macos_release() {
+  tmp=$(mktemp -d)
+  say "Downloading MDView..."
+  curl -fsSL "$RELEASE_ZIP" -o "$tmp/MDView.zip" || return 1
+  ditto -x -k "$tmp/MDView.zip" "$tmp" || return 1
+  [ -x "$tmp/MDView.app/Contents/MacOS/MDView" ] || return 1
+  codesign --verify --deep "$tmp/MDView.app" 2>/dev/null || return 1
+  pkill -x MDView 2>/dev/null || true
+  rm -rf "$DEST"
+  ditto "$tmp/MDView.app" "$DEST" || return 1
+  rm -rf "$tmp"
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DEST"
+  pluginkit -a "$DEST/Contents/PlugIns/MDViewQuickLook.appex" 2>/dev/null || true
+  pluginkit -e use -i one.sellab.mdview.quicklook 2>/dev/null || true
+  if [ "$SET_DEFAULT" = 1 ]; then "$DEST/Contents/MacOS/MDView" --set-default; fi
+}
+
+install_macos_source() {
   if ! xcode-select -p >/dev/null 2>&1; then
-    say "mdview needs the Xcode Command Line Tools. Installing them now (a dialog will appear); re-run this installer when they finish."
+    say "Building mdview needs the Xcode Command Line Tools. Installing them now (a dialog will appear); re-run this installer when they finish."
     xcode-select --install || true
     exit 1
   fi
   SRC=$(src_dir)
   cd "$SRC"
   if [ "$SET_DEFAULT" = 1 ]; then ./build.sh --default; else ./build.sh --install; fi
+}
+
+install_macos() {
+  if [ "$FROM_SOURCE" = 1 ] || [ -n "$(local_src)" ]; then
+    install_macos_source
+  elif ! install_macos_release; then
+    say "No released app could be downloaded; building from source instead."
+    install_macos_source
+  fi
   install_cli_wrapper '#!/bin/sh
 # mdview: open Markdown files in MDView.app (flags go straight to the binary)
 case "${1:-}" in

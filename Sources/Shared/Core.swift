@@ -173,9 +173,15 @@ enum Template {
     }
 
     /// markdown == nil renders the start page (recents: [[name, dir, path]]).
-    static func html(markdown: String?, fileURL: URL?, scrollY: Int, tocOpen: Bool, recents: [[String: String]] = []) -> String {
-        let extra = (try? JSONSerialization.data(withJSONObject: ["recents": recents])).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+    /// chrome == false leaves out the toolbar and editor (Quick Look). `options` is passed to the page as boot settings.
+    static func html(markdown: String?, fileURL: URL?, scrollY: Int, tocOpen: Bool, recents: [[String: String]] = [],
+                     chrome: Bool = true, options: [String: Any] = [:]) -> String {
+        var settings = options
+        settings["recents"] = recents
+        if let fileURL { settings["name"] = fileURL.lastPathComponent; settings["path"] = (fileURL.path as NSString).abbreviatingWithTildeInPath }
+        let extra = (try? JSONSerialization.data(withJSONObject: settings)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
         var classes: [String] = []
+        if !chrome { classes.append("nochrome") }
         if markdown == nil { classes.append("start") }
         if tocOpen && markdown != nil { classes.append("toc-open") }
         return shell

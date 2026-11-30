@@ -21,6 +21,10 @@ enum Prefs {
         set { d.set(newValue, forKey: "appearance") }
     }
     static var editorApp: String? { d.string(forKey: "EditorApp") }   // name, bundle id, or path
+    static var editLayout: String {          // "split" | "edit": the layout the Edit button returns to
+        get { d.string(forKey: "editLayout") == "edit" ? "edit" : "split" }
+        set { d.set(newValue, forKey: "editLayout") }
+    }
 
     static func scroll(for url: URL) -> Int {
         ((d.dictionary(forKey: "scroll") as? [String: [Int]])?[url.path])?.first ?? 0
@@ -59,14 +63,20 @@ final class Document: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDele
     private var pendingAnchor: String?
     private var pageLoaded = false
     private var exporting = false
+    private var readable = true
+    private var startMode: String?
+    private(set) var mode = "read"
+    var closeConfirmed = false
+    var isEdited: Bool { window.isDocumentEdited }
     var snapshotPath: String?          // debug: --snapshot <png|pdf|html>
     private(set) var lastRenderMs = -1
 
     var isStart: Bool { url == nil }
     var pageURL: URL { url.map(Template.baseURL) ?? Template.startBase }
 
-    init(url: URL?, anchor: String? = nil) {
+    init(url: URL?, anchor: String? = nil, startMode: String? = nil) {
         self.url = url
+        self.startMode = startMode
         self.root = url.map(Roots.root)
         self.pendingAnchor = anchor
         let config = WKWebViewConfiguration()
@@ -122,9 +132,13 @@ final class Document: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDele
     func load() {
         pageLoaded = false
         if let url {
-            let md = readMarkdown() ?? "> **MDView:** could not read `\(url.path)`."
+            let text = readMarkdown()
+            readable = text != nil
+            let md = text ?? "> **MDView:** could not read `\(url.path)`."
             lastContent = md
-            webView.loadHTMLString(Template.html(markdown: md, fileURL: url, scrollY: Prefs.scroll(for: url), tocOpen: Prefs.tocOpen), baseURL: pageURL)
+            var options: [String: Any] = ["canEdit": readable, "editLayout": Prefs.editLayout]
+            if let m = startMode, readable { options["startMode"] = m; startMode = nil }
+            webView.loadHTMLString(Template.html(markdown: md, fileURL: url, scrollY: Prefs.scroll(for: url), tocOpen: Prefs.tocOpen, options: options), baseURL: pageURL)
         } else {
             webView.loadHTMLString(Template.html(markdown: nil, fileURL: nil, scrollY: 0, tocOpen: false, recents: AppDelegate.shared.recentEntries()), baseURL: pageURL)
         }
@@ -137,12 +151,69 @@ final class Document: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDele
 
     func refresh(force: Bool = false) {
         guard let url else { if force { load() }; return }
-        guard let md = readMarkdown() else { window.title = url.lastPathComponent + " (missing)"; return }
-        window.title = url.lastPathComponent
+        guard let md = readMarkdown() else { if !isEdited { window.title = url.lastPathComponent + " (missing)" }; return }
+        if !readable { load(); return }                      // the file became readable: start over with editing enabled
         guard force || md != lastContent else { return }
         lastContent = md
         guard pageLoaded else { return }
-        webView.evaluateJavaScript("MDV.render(\(Template.jsString(md)))")
+        webView.evaluateJavaScript("MDV.fileChanged(\(Template.jsString(md)))")
+    }
+
+    // MARK: Saving
+
+    /// Writes the editor's text to the file. Returns nil on success, or the reason it failed.
+    private func write(_ text: String) -> String? {
+        guard let url else { return "No file" }
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            lastContent = text
+            return nil
+        } catch { return error.localizedDescription }
+    }
+
+    /// Asks the page for its text and saves it; used when closing or quitting with unsaved changes.
+    private func saveFromPage(_ done: @escaping (Bool) -> Void) {
+        webView.evaluateJavaScript("MDV.getText()") { [weak self] result, _ in
+            guard let self, let text = result as? String else { done(false); return }
+            if let reason = self.write(text) {
+                let a = NSAlert(); a.alertStyle = .warning
+                a.messageText = "The document could not be saved."; a.informativeText = reason
+                a.beginSheetModal(for: self.window) { _ in done(false) }
+            } else {
+                self.webView.evaluateJavaScript("MDV.fileChanged(\(Template.jsString(text)))")
+                done(true)
+            }
+        }
+    }
+
+    /// Save / Cancel / Don't Save. Calls back with true when the window may go away.
+    func confirmClose(_ done: @escaping (Bool) -> Void) {
+        guard isEdited, let url else { done(true); return }
+        let a = NSAlert()
+        a.messageText = "Do you want to save the changes made to “\(url.lastPathComponent)”?"
+        a.informativeText = "Your changes will be lost if you don’t save them."
+        a.addButton(withTitle: "Save")
+        a.addButton(withTitle: "Cancel")
+        a.addButton(withTitle: "Don’t Save")
+        a.buttons[2].hasDestructiveAction = true
+        window.makeKeyAndOrderFront(nil)
+        a.beginSheetModal(for: window) { [weak self] r in
+            switch r {
+            case .alertFirstButtonReturn: self?.saveFromPage(done) ?? done(false)
+            case .alertThirdButtonReturn: done(true)
+            default: done(false)
+            }
+        }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard isEdited, !closeConfirmed else { return true }
+        confirmClose { [weak self] ok in
+            guard ok, let self else { return }
+            self.closeConfirmed = true
+            self.window.close()
+        }
+        return false
     }
 
     func scrollTo(anchor: String) {
@@ -181,7 +252,7 @@ final class Document: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDele
     // MARK: Appearance
 
     func applyAppearance() {
-        switch Prefs.appearance {
+        switch ProcessInfo.processInfo.environment["MDVIEW_APPEARANCE"] ?? Prefs.appearance {
         case "light": window.appearance = NSAppearance(named: .aqua)
         case "dark":  window.appearance = NSAppearance(named: .darkAqua)
         default:      window.appearance = nil
@@ -193,6 +264,27 @@ final class Document: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDele
     @objc func reloadDocument(_ sender: Any?) { refresh(force: true) }
     @objc func revealInFinder(_ sender: Any?) { if let url { NSWorkspace.shared.activateFileViewerSelecting([url]) } }
     @objc func editInEditor(_ sender: Any?) { if let url { AppDelegate.shared.edit(url) } }
+    @objc func saveDocument(_ sender: Any?) { webView.evaluateJavaScript("MDV.save()") }
+    @objc func toggleEditing(_ sender: Any?) { webView.evaluateJavaScript("MDV.toggleEdit()") }
+    @objc func modeRead(_ sender: Any?) { webView.evaluateJavaScript("MDV.setMode('read')") }
+    @objc func modeSplit(_ sender: Any?) { webView.evaluateJavaScript("MDV.setMode('split')") }
+    @objc func modeEdit(_ sender: Any?) { webView.evaluateJavaScript("MDV.setMode('edit')") }
+    @objc func formatText(_ sender: NSMenuItem) {
+        if let name = sender.representedObject as? String { webView.evaluateJavaScript("MDV.format(\(Template.jsString(name)))") }
+    }
+    private func perform(action: String) {
+        switch action {
+        case "new":            AppDelegate.shared.newDocument(nil)
+        case "open":           AppDelegate.shared.showOpenPanel()
+        case "exportHTML":     exportHTML(nil)
+        case "exportPDF":      exportPDF(nil)
+        case "print":          printDocument(nil)
+        case "externalEditor": editInEditor(nil)
+        case "reveal":         revealInFinder(nil)
+        case "copyPath":       copyPath(nil)
+        default: break
+        }
+    }
     @objc func toggleOutline(_ sender: Any?) { webView.evaluateJavaScript("MDV.toggleTOC()") }
     @objc func findInPage(_ sender: Any?) { webView.evaluateJavaScript("MDV.find()") }
     @objc func findNext(_ sender: Any?) { webView.evaluateJavaScript("MDV.findNext()") }
@@ -225,9 +317,14 @@ final class Document: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDele
     }
     func writePDF(to out: URL, completion: @escaping (Bool) -> Void) {
         exporting = true
-        webView.createPDF(configuration: WKPDFConfiguration()) { [weak self] result in
-            self?.exporting = false
-            if case .success(let data) = result, (try? data.write(to: out)) != nil { completion(true) } else { completion(false) }
+        // The PDF is a capture of the page, so the toolbar and editor are hidden for its duration.
+        webView.evaluateJavaScript("MDV.setExporting(true)") { [weak self] _, _ in
+            guard let self else { return }
+            self.webView.createPDF(configuration: WKPDFConfiguration()) { [weak self] result in
+                self?.webView.evaluateJavaScript("MDV.setExporting(false)")
+                self?.exporting = false
+                if case .success(let data) = result, (try? data.write(to: out)) != nil { completion(true) } else { completion(false) }
+            }
         }
     }
     func writeHTML(to out: URL, completion: @escaping (Bool) -> Void) {
@@ -254,7 +351,15 @@ final class Document: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDele
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        guard isStart, let action = item.action else { return true }
+        guard let action = item.action else { return true }
+        if action == #selector(saveDocument(_:)) { return isEdited }
+        let modes: [Selector: String] = [#selector(modeRead(_:)): "read", #selector(modeSplit(_:)): "split", #selector(modeEdit(_:)): "edit"]
+        if let m = modes[action] { item.state = (!isStart && mode == m) ? .on : .off; return !isStart && (readable || m == "read") }
+        if action == #selector(toggleEditing(_:)) || action == #selector(formatText(_:)) { return !isStart && readable }
+        if action == #selector(editInEditor(_:)), let app = AppDelegate.shared.editorURL() {
+            item.title = "Open in \(FileManager.default.displayName(atPath: app.path).replacingOccurrences(of: ".app", with: ""))"
+        }
+        guard isStart else { return true }
         let documentOnly: [Selector] = [#selector(reloadDocument(_:)), #selector(revealInFinder(_:)), #selector(editInEditor(_:)),
                                         #selector(toggleOutline(_:)), #selector(findInPage(_:)), #selector(findNext(_:)),
                                         #selector(findPrevious(_:)), #selector(copyPath(_:)), #selector(exportPDF(_:)),
@@ -271,7 +376,14 @@ final class Document: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDele
         case "toc":       Prefs.tocOpen = body["open"] as? Bool ?? false
         case "wikilink":  if let t = body["target"] as? String { openWikilink(t, anchor: body["anchor"] as? String ?? "") }
         case "copy":      if let t = body["text"] as? String { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(t, forType: .string) }
-        case "edit":      if let url { AppDelegate.shared.edit(url) }
+        case "save":
+            guard let text = body["text"] as? String else { break }
+            let failure = write(text)
+            webView.evaluateJavaScript("MDV.saved(\(failure == nil), \(Template.jsString(failure ?? "")))")
+        case "dirty":     window.isDocumentEdited = body["dirty"] as? Bool ?? false
+        case "mode":      mode = body["mode"] as? String ?? "read"
+        case "pref":      if body["key"] as? String == "editLayout", let v = body["value"] as? String { Prefs.editLayout = v }
+        case "action":    if let name = body["name"] as? String { perform(action: name) }
         case "title":     if let url { let t = (body["title"] as? String ?? "").trimmingCharacters(in: .whitespaces); window.title = t.isEmpty ? url.lastPathComponent : t }
         case "open":      if let p = body["path"] as? String { AppDelegate.shared.open(URL(fileURLWithPath: p)) }
         case "openPanel": AppDelegate.shared.showOpenPanel()
@@ -312,6 +424,9 @@ final class Document: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDele
         pageLoaded = true
         if let a = pendingAnchor { pendingAnchor = nil; scrollTo(anchor: a) }
         if url != nil, let md = readMarkdown(), md != lastContent { lastContent = md; refresh(force: true) }
+        if snapshotPath != nil, let js = ProcessInfo.processInfo.environment["MDVIEW_SNAPSHOT_JS"] {   // tests: drive the page before capturing
+            webView.evaluateJavaScript(js) { _, err in if let err { fputs("snapshot js: \(err.localizedDescription)\n", stderr) } }
+        }
         if let path = snapshotPath {
             let delay = Double(ProcessInfo.processInfo.environment["MDVIEW_SNAPSHOT_DELAY"] ?? "") ?? 1.0
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
@@ -351,7 +466,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private(set) var documents: [Document] = []
     private var cascadePoint = NSPoint.zero
     private var appearanceItems: [String: NSMenuItem] = [:]
-    private var editItem: NSMenuItem?
     private var recentMenu: NSMenu?
 
     // MARK: Lifecycle
@@ -384,10 +498,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationOpenUntitledFile(_ sender: NSApplication) -> Bool { newStartWindow(); return true }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
+    /// Walks through the windows with unsaved changes, one sheet at a time, before quitting.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let edited = documents.filter { $0.isEdited && !$0.closeConfirmed }
+        guard !edited.isEmpty else { return .terminateNow }
+        func ask(_ i: Int) {
+            guard i < edited.count else { sender.reply(toApplicationShouldTerminate: true); return }
+            edited[i].confirmClose { ok in
+                if ok { edited[i].closeConfirmed = true; ask(i + 1) }
+                else { edited.forEach { $0.closeConfirmed = false }; sender.reply(toApplicationShouldTerminate: false) }
+            }
+        }
+        ask(0)
+        return .terminateLater
+    }
+
     // MARK: Documents
 
     func recentEntries() -> [[String: String]] {
-        NSDocumentController.shared.recentDocumentURLs.prefix(12).map {
+        NSDocumentController.shared.recentDocumentURLs.filter { FileManager.default.fileExists(atPath: $0.path) }.prefix(12).map {
             ["name": $0.lastPathComponent, "dir": ($0.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath, "path": $0.path]
         }
     }
@@ -402,7 +531,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         activate()
     }
 
-    func open(_ rawURL: URL, anchor: String? = nil) {
+    /// New document: pick where it lives, create it, and open it ready to type.
+    @objc func newDocument(_ sender: Any?) {
+        let p = NSSavePanel()
+        p.allowedContentTypes = [markdownType]
+        p.nameFieldStringValue = "Untitled.md"
+        p.title = "New Markdown File"
+        p.prompt = "Create"
+        p.message = "Choose a name and location for the new file"
+        activate()
+        guard p.runModal() == .OK, let url = p.url else { return }
+        do { try "".write(to: url, atomically: true, encoding: .utf8) }
+        catch { let a = NSAlert(error: error); a.runModal(); return }
+        if let existing = documents.first(where: { $0.url == url.standardizedFileURL.resolvingSymlinksInPath() }) { existing.window.close() }
+        open(url, startMode: "edit")
+    }
+
+    func open(_ rawURL: URL, anchor: String? = nil, startMode: String? = nil) {
         let url = rawURL.standardizedFileURL.resolvingSymlinksInPath()
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else { NSSound.beep(); return }
@@ -411,8 +556,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let a = anchor { d.scrollTo(anchor: a) }
             activate(); return
         }
-        let d = Document(url: url, anchor: anchor)
-        NSDocumentController.shared.noteNewRecentDocumentURL(url)
+        let d = Document(url: url, anchor: anchor, startMode: startMode)
+        if !CommandLine.arguments.contains("--snapshot") { NSDocumentController.shared.noteNewRecentDocumentURL(url) }
         let startDoc = documents.first { $0.isStart && $0.window.isKeyWindow } ?? documents.first { $0.isStart }
         if let startDoc {
             d.window.setFrame(startDoc.window.frame, display: false)
@@ -513,7 +658,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         p.allowedContentTypes = [markdownType, .plainText, .text]
         p.allowsMultipleSelection = true
         p.canChooseDirectories = false
-        p.message = "Choose a Markdown file to view"
+        p.message = "Choose a Markdown file"
         activate()
         if p.runModal() == .OK { p.urls.forEach { open($0) } }
     }
@@ -536,12 +681,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(withTitle: "Clear Menu", action: #selector(clearRecent(_:)), keyEquivalent: "")
     }
 
-    func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        if item === editItem, let app = editorURL() {
-            item.title = "Edit in \(FileManager.default.displayName(atPath: app.path))"
-        }
-        return true
-    }
 
     private func buildMenu() {
         func item(_ title: String, _ action: Selector?, _ key: String = "", _ mods: NSEvent.ModifierFlags = [.command]) -> NSMenuItem {
@@ -564,17 +703,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let appItem = NSMenuItem(); appItem.submenu = appMenu; main.addItem(appItem)
 
         let file = NSMenu(title: "File")
-        file.addItem(item("New Window", #selector(newWindow(_:)), "n"))
+        file.addItem(item("New…", #selector(newDocument(_:)), "n"))
+        file.addItem(item("New Window", #selector(newWindow(_:)), "n", [.command, .shift]))
         file.addItem(item("Open…", #selector(openDocument(_:)), "o"))
         let recent = NSMenu(title: "Open Recent"); recent.delegate = self; recentMenu = recent
         let recentItem = NSMenuItem(title: "Open Recent", action: nil, keyEquivalent: ""); recentItem.submenu = recent
         file.addItem(recentItem)
         file.addItem(.separator())
         file.addItem(item("Close", #selector(NSWindow.performClose(_:)), "w"))
+        file.addItem(item("Save", #selector(Document.saveDocument(_:)), "s"))
         file.addItem(item("Reload", #selector(Document.reloadDocument(_:)), "r"))
         file.addItem(.separator())
-        let edit = item("Edit in Editor", #selector(Document.editInEditor(_:)), "e"); editItem = edit
-        file.addItem(edit)
+        file.addItem(item("Open in External Editor", #selector(Document.editInEditor(_:)), "e", [.command, .option]))
         file.addItem(item("Reveal in Finder", #selector(Document.revealInFinder(_:)), "r", [.command, .option]))
         file.addItem(item("Copy Path", #selector(Document.copyPath(_:)), "c", [.command, .option]))
         file.addItem(.separator())
@@ -584,7 +724,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let fileItem = NSMenuItem(); fileItem.submenu = file; main.addItem(fileItem)
 
         let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(item("Undo", Selector(("undo:")), "z"))
+        editMenu.addItem(item("Redo", Selector(("redo:")), "z", [.command, .shift]))
+        editMenu.addItem(.separator())
+        editMenu.addItem(item("Cut", #selector(NSText.cut(_:)), "x"))
         editMenu.addItem(item("Copy", #selector(NSText.copy(_:)), "c"))
+        editMenu.addItem(item("Paste", #selector(NSText.paste(_:)), "v"))
         editMenu.addItem(item("Select All", #selector(NSText.selectAll(_:)), "a"))
         editMenu.addItem(.separator())
         editMenu.addItem(item("Find…", #selector(Document.findInPage(_:)), "f"))
@@ -592,7 +737,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         editMenu.addItem(item("Find Previous", #selector(Document.findPrevious(_:)), "g", [.command, .shift]))
         let editMenuItem = NSMenuItem(); editMenuItem.submenu = editMenu; main.addItem(editMenuItem)
 
+        let format = NSMenu(title: "Format")
+        for (title, name, key, mods) in [("Bold", "bold", "b", NSEvent.ModifierFlags.command), ("Italic", "italic", "i", .command),
+                                         ("Strikethrough", "strike", "x", [.command, .shift]), ("Inline Code", "code", "j", .command),
+                                         ("Link", "link", "k", .command), ("-", "", "", []),
+                                         ("Heading", "heading", "h", [.command, .shift]), ("Bulleted List", "ul", "8", [.command, .shift]),
+                                         ("Numbered List", "ol", "7", [.command, .shift]), ("Task List", "task", "l", [.command, .shift]),
+                                         ("Quote", "quote", "'", .command), ("-", "", "", []),
+                                         ("Code Block", "codeblock", "c", [.command, .shift]), ("Table", "table", "t", [.command, .option]),
+                                         ("Divider", "hr", "", [])] {
+            if title == "-" { format.addItem(.separator()); continue }
+            let i = item(title, #selector(Document.formatText(_:)), key, mods); i.representedObject = name
+            format.addItem(i)
+        }
+        let formatItem = NSMenuItem(); formatItem.submenu = format; main.addItem(formatItem)
+
         let view = NSMenu(title: "View")
+        view.addItem(item("Read", #selector(Document.modeRead(_:)), "1"))
+        view.addItem(item("Split", #selector(Document.modeSplit(_:)), "2"))
+        view.addItem(item("Edit", #selector(Document.modeEdit(_:)), "3"))
+        view.addItem(item("Toggle Editing", #selector(Document.toggleEditing(_:)), "e"))
+        view.addItem(.separator())
         view.addItem(item("Toggle Outline", #selector(Document.toggleOutline(_:)), "o", [.command, .shift]))
         view.addItem(.separator())
         view.addItem(item("Actual Size", #selector(actualSize(_:)), "0"))
@@ -650,7 +815,7 @@ func setAsDefaultHandler(completion: @escaping (String) -> Void) {
 let cli = CommandLine.arguments
 if cli.contains("--help") || cli.contains("-h") {
     print("""
-    MDView — a lightweight Markdown viewer
+    MDView — a lightweight Markdown viewer and editor
     usage: MDView [file.md ...]
            MDView --set-default          make MDView the default app for Markdown files
            MDView --which                print the current default app for Markdown

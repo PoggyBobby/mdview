@@ -87,7 +87,7 @@ section.footnotes a.fn-back { margin-left: .3em; text-decoration: none; }
 .mermaid.error pre { text-align: left; color: var(--h-del); white-space: pre-wrap; }
 .katex-display { overflow: auto hidden; padding: .2em 0; } .katex { font-size: 1.05em; }
 .math-error { color: var(--h-del); }
-#toc { display: none; position: fixed; left: 0; top: 0; bottom: 0; width: var(--toc-w); overflow: auto; padding: 18px 14px 40px 18px;
+#toc { display: none; position: fixed; left: 0; bottom: 0; z-index: 6; width: var(--toc-w); overflow: auto; padding: 18px 14px 40px 18px;
   border-right: 1px solid var(--border); background: var(--bg); font-size: 13px; line-height: 1.4; }
 body.toc-open #toc { display: block; }
 #toc h6 { margin: 0 0 .7em; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
@@ -97,7 +97,7 @@ body.toc-open #toc { display: block; }
 #toc li a:hover { color: var(--accent); text-decoration: none; }
 #toc .toc-h1 { font-weight: 600; } #toc .toc-h2 { padding-left: 16px; } #toc .toc-h3 { padding-left: 28px; color: var(--muted); } #toc .toc-h4 { padding-left: 40px; color: var(--muted); }
 #toc .toc-empty { color: var(--muted); }
-#findbar { position: fixed; top: 10px; right: 14px; z-index: 10; display: flex; gap: 4px; align-items: center;
+#findbar { position: fixed; right: 14px; z-index: 10; display: flex; gap: 4px; align-items: center;
   background: var(--bg); border: 1px solid var(--border); border-radius: 9px; padding: 6px 8px; box-shadow: 0 6px 22px rgba(0,0,0,.18); }
 #findbar[hidden] { display: none; }
 #findbar input { width: 230px; font: 13px system-ui; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px;
@@ -125,13 +125,132 @@ body.start #start { display: block; } body.start main, body.start #toc { display
 .hljs-title, .hljs-title.function_, .hljs-title.class_, .hljs-section, .hljs-name, .hljs-selector-pseudo { color: var(--h-fn); }
 .hljs-type, .hljs-built_in, .hljs-variable, .hljs-template-variable, .hljs-attribute, .hljs-property, .hljs-params { color: var(--h-type); }
 .hljs-deletion { color: var(--h-del); } .hljs-emphasis { font-style: italic; } .hljs-strong { font-weight: bold; }
-@media print { #toc, #findbar, .copy, a.anchor { display: none !important; } body.toc-open main { margin-left: 0; } main { max-width: none; padding: 0; } .codeblock pre { white-space: pre-wrap; } }
+/* ---------- app chrome: toolbar, editor, status ---------- */
+:root { --bar-h: 44px; }
+html { scroll-padding-top: calc(var(--bar-h) + 14px); }
+body { padding-top: var(--bar-h); }
+body.start, body.nochrome { padding-top: 0; } body.nochrome { --bar-h: 0px; }
+body.start #bar, body.nochrome #bar, body.start #editor-pane, body.nochrome #editor-pane { display: none !important; }
+#bar { position: fixed; top: 0; left: 0; right: 0; height: var(--bar-h); z-index: 20; display: flex; align-items: center; gap: 6px; padding: 0 10px;
+  background: color-mix(in srgb, var(--bg) 86%, transparent); -webkit-backdrop-filter: saturate(1.6) blur(14px); backdrop-filter: saturate(1.6) blur(14px);
+  border-bottom: 1px solid var(--border); font: 13px/1 -apple-system, system-ui, "Segoe UI", Roboto, sans-serif; user-select: none; -webkit-user-select: none; }
+#bar .spacer { flex: 1; min-width: 4px; }
+.tb { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 28px; min-width: 30px; padding: 0 7px; font: inherit; color: var(--fg);
+  background: none; border: 1px solid transparent; border-radius: 7px; cursor: pointer; }
+.tb:hover { background: var(--code-bg); } .tb:active { background: var(--border); }
+.tb:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.tb[disabled] { opacity: .38; cursor: default; background: none; }
+.tb.on { background: var(--code-bg); color: var(--accent); }
+.tb svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+#tb-title { display: flex; align-items: baseline; gap: 7px; min-width: 0; padding: 0 6px; }
+#tb-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#tb-state { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.seg { display: inline-flex; padding: 2px; border-radius: 9px; background: var(--code-bg); }
+.seg button { height: 24px; padding: 0 12px; font: inherit; color: var(--muted); background: none; border: 0; border-radius: 7px; cursor: pointer; }
+.seg button:hover { color: var(--fg); }
+.seg button.on { background: var(--bg); color: var(--fg); font-weight: 600; box-shadow: 0 0 0 1px var(--border), 0 1px 2px rgba(0,0,0,.08); }
+.seg button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#tb-save { border-color: var(--border); padding: 0 12px; font-weight: 600; }
+#tb-save:not([disabled]) { background: var(--accent); border-color: var(--accent); color: #fff; }
+body:not(.mode-split):not(.mode-edit):not(.dirty) #tb-save { display: none; }
+body.readonly .seg, body.readonly #tb-save { display: none; }
+#menu { position: fixed; top: calc(var(--bar-h) - 2px); right: 8px; z-index: 30; min-width: 220px; padding: 5px; background: var(--bg);
+  border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,.2); font: 13px/1 -apple-system, system-ui, "Segoe UI", Roboto, sans-serif; }
+#menu[hidden] { display: none; }
+#menu button { display: flex; justify-content: space-between; gap: 18px; width: 100%; padding: 8px 10px; font: inherit; color: var(--fg); text-align: left; background: none; border: 0; border-radius: 6px; cursor: pointer; }
+#menu button:hover, #menu button:focus-visible { background: var(--accent); color: #fff; outline: none; }
+#menu button kbd { font: inherit; border: 0; background: none; padding: 0; opacity: .6; }
+#menu hr { margin: 5px 0; }
+#editor-pane { display: none; position: fixed; top: var(--bar-h); bottom: 0; left: 0; width: 50%; z-index: 5; flex-direction: column; background: var(--bg); border-right: 1px solid var(--border); }
+body.toc-open #editor-pane { left: var(--toc-w); }
+body.mode-split #editor-pane { display: flex; }
+body.mode-split.toc-open #editor-pane { width: calc((100% - var(--toc-w)) / 2); }
+body.mode-split main { margin: 0 0 0 50%; max-width: none; padding: 28px 34px 96px; }
+body.mode-split.toc-open main { margin-left: calc(var(--toc-w) + (100% - var(--toc-w)) / 2); }
+body.mode-edit #editor-pane { display: flex; width: 100%; border-right: 0; }
+body.mode-edit.toc-open #editor-pane { width: calc(100% - var(--toc-w)); }
+body.mode-edit main { display: none; }
+@media (max-width: 720px) {
+  body.mode-split main { display: none; }
+  body.mode-split #editor-pane { width: 100%; border-right: 0; }
+  body.mode-split.toc-open #editor-pane { width: calc(100% - var(--toc-w)); }
+  #tb-state, .tb .label { display: none; }
+}
+#fmt { display: flex; flex-wrap: wrap; gap: 1px; padding: 5px 8px; border-bottom: 1px solid var(--border); }
+#fmt .tb { height: 26px; min-width: 28px; padding: 0 5px; color: var(--muted); font: 600 13px/1 -apple-system, system-ui, sans-serif; }
+#fmt .tb:hover { color: var(--fg); } #fmt .sep { width: 1px; margin: 4px 5px; background: var(--border); }
+#editor { flex: 1; min-height: 0; width: 100%; resize: none; border: 0; outline: 0; margin: 0; padding: 22px 26px 45vh; background: var(--bg); color: var(--fg);
+  font: 14px/1.65 ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace; tab-size: 4; white-space: pre-wrap; overflow-wrap: break-word; caret-color: var(--accent); }
+body.mode-edit #editor { padding-left: max(26px, calc((100% - 780px) / 2)); padding-right: max(26px, calc((100% - 780px) / 2)); }
+#editor::selection { background: color-mix(in srgb, var(--accent) 28%, transparent); }
+#status { display: flex; justify-content: space-between; gap: 12px; padding: 5px 12px; border-top: 1px solid var(--border); color: var(--muted);
+  font: 11.5px/1.3 -apple-system, system-ui, "Segoe UI", Roboto, sans-serif; white-space: nowrap; overflow: hidden; user-select: none; -webkit-user-select: none; }
+#banner { position: fixed; top: calc(var(--bar-h) + 10px); left: 50%; transform: translateX(-50%); z-index: 25; display: flex; align-items: center; gap: 10px; max-width: calc(100% - 28px);
+  padding: 8px 10px 8px 14px; background: var(--bg); border: 1px solid var(--border); border-left: 3px solid #e0841a; border-radius: 9px; box-shadow: 0 8px 26px rgba(0,0,0,.2);
+  font: 13px/1.3 -apple-system, system-ui, "Segoe UI", Roboto, sans-serif; }
+#banner[hidden] { display: none; } #banner.error { border-left-color: #e0443e; }
+#banner button { font: inherit; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--code-bg); color: var(--fg); cursor: pointer; white-space: nowrap; }
+#banner button:hover { border-color: var(--accent); color: var(--accent); }
+#findbar { top: calc(var(--bar-h) + 10px); }
+#toc { top: var(--bar-h); }
+#start .actions { display: flex; gap: 10px; justify-content: center; margin-bottom: 1.8em; }
+body.exporting { padding-top: 0; }
+body.exporting #bar, body.exporting #editor-pane, body.exporting #toc, body.exporting #findbar, body.exporting #banner, body.exporting #menu { display: none !important; }
+body.exporting main { display: block !important; margin: 0 auto !important; max-width: var(--max) !important; padding: 36px 44px 96px !important; }
+@media print { #toc, #findbar, #bar, #editor-pane, #banner, #menu, .copy, a.anchor { display: none !important; } body { padding-top: 0 !important; } main { display: block !important; margin: 0 !important; max-width: none !important; padding: 0 !important; } .codeblock pre { white-space: pre-wrap; } }
 </style>
 <script src="mdview://app/vendor/marked.umd.js"></script>
 <script src="mdview://app/vendor/highlight.min.js"></script>
 <script src="mdview://app/vendor/katex/katex.min.js"></script>
 </head>
 <body class="@@BODYCLASS@@">
+<header id="bar">
+  <button class="tb" id="tb-toc" type="button" title="Outline" aria-label="Toggle outline"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y="2.5" width="12.4" height="11" rx="2"/><path d="M6 2.5v11"/></svg></button>
+  <div id="tb-title"><span id="tb-name"></span><span id="tb-state"></span></div>
+  <span class="spacer"></span>
+  <div class="seg" role="tablist" aria-label="Mode">
+    <button type="button" role="tab" data-mode="read" title="Read">Read</button>
+    <button type="button" role="tab" data-mode="split" title="Edit with live preview">Split</button>
+    <button type="button" role="tab" data-mode="edit" title="Edit">Edit</button>
+  </div>
+  <button class="tb" id="tb-save" type="button" title="Save" disabled>Save</button>
+  <button class="tb" id="tb-find" type="button" title="Find" aria-label="Find"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.3"/><path d="M10.2 10.2 14 14"/></svg></button>
+  <button class="tb" id="tb-more" type="button" title="More" aria-label="More actions" aria-haspopup="menu"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.2" cy="8" r=".9"/><circle cx="8" cy="8" r=".9"/><circle cx="12.8" cy="8" r=".9"/></svg></button>
+</header>
+<div id="menu" role="menu" hidden>
+  <button type="button" role="menuitem" data-action="new">New file…</button>
+  <button type="button" role="menuitem" data-action="open">Open…</button>
+  <hr>
+  <button type="button" role="menuitem" data-action="exportHTML">Export as HTML…</button>
+  <button type="button" role="menuitem" data-action="exportPDF">Export as PDF…</button>
+  <button type="button" role="menuitem" data-action="print">Print…</button>
+  <hr>
+  <button type="button" role="menuitem" data-action="externalEditor">Open in external editor</button>
+  <button type="button" role="menuitem" data-action="reveal">Show in folder</button>
+  <button type="button" role="menuitem" data-action="copyPath">Copy path</button>
+</div>
+<div id="banner" role="alert" hidden><span id="banner-text"></span><span id="banner-actions"></span></div>
+<section id="editor-pane" aria-label="Editor">
+  <div id="fmt" role="toolbar" aria-label="Formatting">
+    <button class="tb" type="button" data-fmt="heading" title="Heading (repeat to change level)">H</button>
+    <button class="tb" type="button" data-fmt="bold" title="Bold"><b>B</b></button>
+    <button class="tb" type="button" data-fmt="italic" title="Italic"><i style="font-family:Georgia,serif">I</i></button>
+    <button class="tb" type="button" data-fmt="strike" title="Strikethrough"><s>S</s></button>
+    <button class="tb" type="button" data-fmt="code" title="Inline code"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 4.5 2 8l3.5 3.5M10.5 4.5 14 8l-3.5 3.5"/></svg></button>
+    <button class="tb" type="button" data-fmt="link" title="Link"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.8 9.2a2.6 2.6 0 0 0 3.7 0l2.2-2.2a2.6 2.6 0 0 0-3.7-3.7l-.8.8"/><path d="M9.2 6.8a2.6 2.6 0 0 0-3.7 0L3.3 9a2.6 2.6 0 0 0 3.7 3.7l.8-.8"/></svg></button>
+    <span class="sep"></span>
+    <button class="tb" type="button" data-fmt="ul" title="Bulleted list"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="2.6" cy="4" r=".7"/><circle cx="2.6" cy="8" r=".7"/><circle cx="2.6" cy="12" r=".7"/><path d="M6 4h8M6 8h8M6 12h8"/></svg></button>
+    <button class="tb" type="button" data-fmt="ol" title="Numbered list"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.5 4h7.5M6.5 8h7.5M6.5 12h7.5M2 3l1-.6V6M2 10.2c.4-.6 1.8-.6 1.8.3 0 .8-1.8 1.4-1.8 2.5h1.9"/></svg></button>
+    <button class="tb" type="button" data-fmt="task" title="Task list"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="11.5" height="11" rx="2.2"/><path d="m5 8.2 2 2 3.8-4.2"/></svg></button>
+    <button class="tb" type="button" data-fmt="quote" title="Quote"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3v10M6.5 5h7.5M6.5 8h7.5M6.5 11h5"/></svg></button>
+    <span class="sep"></span>
+    <button class="tb" type="button" data-fmt="codeblock" title="Code block"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y="2.5" width="12.4" height="11" rx="2"/><path d="M6.2 6.2 4.5 8l1.7 1.8M9.8 6.2 11.5 8l-1.7 1.8"/></svg></button>
+    <button class="tb" type="button" data-fmt="table" title="Table"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y="2.5" width="12.4" height="11" rx="2"/><path d="M1.8 6.3h12.4M1.8 9.9h12.4M6 2.5v11M10 2.5v11"/></svg></button>
+    <button class="tb" type="button" data-fmt="hr" title="Divider"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h12"/></svg></button>
+  </div>
+  <textarea id="editor" spellcheck="true" autocapitalize="off" autocomplete="off" aria-label="Markdown source"></textarea>
+  <div id="status"><span id="st-pos"></span><span id="st-count"></span></div>
+</section>
 <div id="findbar" hidden>
   <input id="find-input" type="text" placeholder="Find" spellcheck="false" autocomplete="off">
   <span id="find-count"></span>
@@ -142,9 +261,9 @@ body.start #start { display: block; } body.start main, body.start #toc { display
 <nav id="toc"><h6>Outline</h6></nav>
 <section id="start">
   <h1>MDView</h1>
-  <p>A lightweight Markdown viewer.</p>
+  <p>A lightweight Markdown viewer and editor.</p>
   <div class="drop">Drop a Markdown file here</div>
-  <button id="start-open" type="button">Open a file…</button>
+  <div class="actions"><button id="start-open" type="button">Open a file…</button><button id="start-new" type="button">New file…</button></div>
   <div id="start-recent"></div>
 </section>
 <main id="content"></main>

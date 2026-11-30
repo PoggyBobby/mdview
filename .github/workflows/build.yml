@@ -18,6 +18,12 @@ jobs:
           MDVIEW_SNAPSHOT_DELAY=5 build/MDView.app/Contents/MacOS/MDView --snapshot out.html samples/Sample.md
           test "$(stat -f%z out.pdf)" -gt 20000
           grep -q 'class="footnotes"' out.html && grep -q 'katex' out.html
+      - name: Editor checks
+        run: |
+          cp samples/Sample.md edit-me.md
+          MDVIEW_SNAPSHOT_DELAY=5 MDVIEW_SNAPSHOT_JS="$(cat tests/editor_test.js)" build/MDView.app/Contents/MacOS/MDView --snapshot editor.png edit-me.md 2>&1 | tee editor.txt
+          grep -q 'EDITOR-TEST PASS' editor.txt
+          grep -q 'SAVED-BY-TEST' edit-me.md
       - name: Large document timing
         run: |
           python3 tests/make_large.py large.md 400
@@ -41,18 +47,27 @@ jobs:
         run: |
           python3 -m py_compile linux/mdview.py
           node --check Resources/app.js
+          node --check tests/editor_test.js
           sh -n install.sh
-          shellcheck -S warning install.sh
+          shellcheck -S warning install.sh packaging/linux.sh
       - name: Render the sample document
         run: |
           MDVIEW_SNAPSHOT_DELAY=5 xvfb-run -a -s "-screen 0 1200x2400x24" python3 linux/mdview.py --snapshot out.png samples/Sample.md
           MDVIEW_SNAPSHOT_DELAY=5 xvfb-run -a -s "-screen 0 1200x2400x24" python3 linux/mdview.py --snapshot out.html samples/Sample.md
           test "$(stat -c%s out.png)" -gt 20000
           grep -q 'class="footnotes"' out.html && grep -q 'katex' out.html
+      - name: Editor checks
+        run: |
+          cp samples/Sample.md edit-me.md
+          MDVIEW_SNAPSHOT_DELAY=5 MDVIEW_SNAPSHOT_JS="$(cat tests/editor_test.js)" xvfb-run -a -s "-screen 0 1200x2400x24" python3 linux/mdview.py --snapshot editor.png edit-me.md 2>&1 | tee editor.txt
+          grep -q 'EDITOR-TEST PASS' editor.txt
+          grep -q 'SAVED-BY-TEST' edit-me.md
       - name: Large document timing
         run: |
           python3 tests/make_large.py large.md 400
           MDVIEW_SNAPSHOT_DELAY=20 xvfb-run -a -s "-screen 0 1200x2400x24" python3 linux/mdview.py --snapshot large.html large.md | tee timing.txt
           grep -q 'html written' timing.txt
+      - name: Package
+        run: packaging/linux.sh && test -s dist/mdview.deb && test -s dist/mdview-linux.tar.gz
       - name: Installer dry run
         run: sh install.sh --no-default && test -x "$HOME/.local/bin/mdview" && test -f "$HOME/.local/share/applications/mdview.desktop"

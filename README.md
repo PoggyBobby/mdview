@@ -5,12 +5,13 @@
 <h1 align="center">mdview</h1>
 
 <p align="center">
-  <strong>A lightweight Markdown viewer for Mac and Linux.</strong><br>
-  Opens instantly, re-renders as you type, and never touches the network.
+  <strong>A lightweight Markdown viewer and editor for Mac and Linux.</strong><br>
+  Opens instantly, edits with a live preview, and never touches the network.
 </p>
 
 <p align="center">
   <a href="https://github.com/PoggyBobby/mdview/actions/workflows/build.yml"><img src="https://github.com/PoggyBobby/mdview/actions/workflows/build.yml/badge.svg" alt="build status"></a>
+  <a href="https://github.com/PoggyBobby/mdview/releases/latest"><img src="https://img.shields.io/github/v/release/PoggyBobby/mdview?color=1f6feb" alt="latest release"></a>
   <img src="https://img.shields.io/badge/macOS-13%2B-000000?logo=apple&logoColor=white" alt="macOS 13 or newer">
   <img src="https://img.shields.io/badge/Linux-GTK%20%2B%20WebKitGTK-FCC624?logo=linux&logoColor=black" alt="Linux">
   <img src="https://img.shields.io/badge/network-none-2ea44f" alt="no network access">
@@ -28,22 +29,38 @@ That one line installs mdview and makes it the default app for `.md` files, on e
 | | macOS | Linux |
 |---|---|---|
 | **What you get** | `MDView.app` in `/Applications` plus a Quick Look extension, so Space in Finder previews Markdown | A GTK app under `~/.local`, a desktop entry for `text/markdown`, and a `mdview` command |
-| **Needs** | macOS 13+, Xcode Command Line Tools (the installer offers to install them) | Python 3 with GTK 3 and WebKitGTK bindings (the installer adds them with apt, dnf, pacman, zypper or apk) |
+| **Needs** | macOS 13+, Apple silicon or Intel. Nothing else: the installer downloads the released app | Python 3 with GTK 3 and WebKitGTK bindings (the installer adds them with apt, dnf, pacman, zypper or apk) |
+| **Build it yourself** | `curl -fsSL …/install.sh \| sh -s -- --build` (needs the Xcode Command Line Tools) | not needed, the Linux edition is plain Python |
 | **Keep your current default** | `curl -fsSL …/install.sh \| sh -s -- --no-default` | same |
 | **Uninstall** | `curl -fsSL …/install.sh \| sh -s -- --uninstall` | same |
 
 Prefer to look first? Clone the repo and run `./install.sh`, or on macOS `./build.sh` to just build `build/MDView.app`.
 
+### Packages
+
+Every [release](https://github.com/PoggyBobby/mdview/releases/latest) carries the same builds the installer uses:
+
+| File | For |
+|---|---|
+| `MDView-macos.dmg` | macOS: open it and drag MDView to Applications |
+| `MDView-macos.zip` | macOS: the app on its own |
+| `mdview.deb` | Debian and Ubuntu: `sudo apt install ./mdview.deb` |
+| `mdview-linux.tar.gz` | Any Linux: unpack and run `./install.sh` |
+| `SHA256SUMS` | Checksums for the files above |
+
+The macOS app is signed ad hoc, not notarized by Apple. The install command above is not affected. If you download the `.dmg` or `.zip` in a browser instead, macOS will refuse to open the app the first time; allow it under System Settings > Privacy & Security > Open Anyway, or run `xattr -dr com.apple.quarantine /Applications/MDView.app`.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
-    <img src="docs/screenshot-light.png" width="820" alt="mdview rendering a note with front matter tags, a callout, highlighted code, KaTeX math and a mermaid diagram">
+    <img src="docs/screenshot-light.png" width="860" alt="mdview in split mode: the outline, the Markdown source with its formatting bar, and the live preview with tags, a callout, highlighted code, math and a diagram">
   </picture>
 </p>
 
 ## Why mdview
 
-- **Fast.** A 20,000-line document renders in about a quarter of a second. Files re-render in place when they change on disk, keeping your scroll position.
+- **Read and write in one window.** Read is the default. Split puts the source next to a live preview, Edit gives the source the whole window. One click or ⌘E switches, and the view stays on the paragraph you were looking at.
+- **Fast.** A 20,000-line document renders in about half a second. Files re-render in place when they change on disk, keeping your scroll position.
 - **Private by construction.** No network access, no telemetry, no accounts. A document can only load files from inside its own vault or project, so a stray image link cannot read anything else on your disk.
 - **One renderer, two platforms.** The macOS app and the Linux app run the same page runtime, so a note looks the same on both. Light and dark follow your system.
 - **Obsidian-aware.** Wikilinks, embeds, highlights, callouts and front matter all work the way your vault expects.
@@ -56,12 +73,25 @@ Prefer to look first? Clone the repo and run `./install.sh`, or on macOS `./buil
 | Footnotes `[^1]` | Math with KaTeX: `$inline$` and `$$display$$` | `==highlights==` and callouts such as `> [!NOTE]` (GitHub alerts use the same syntax) |
 | YAML front matter: `title` becomes the heading and window title, `tags` become chips, the rest collapses under **Properties** | Mermaid diagrams in ```` ```mermaid ```` blocks, loaded only when a document uses one | Raw HTML, with scripts, iframes and event handlers stripped |
 
+## Editing
+
+- **Three modes** in the toolbar: Read, Split and Edit. Double-clicking a paragraph in Read mode starts editing at that paragraph.
+- **Formatting bar and shortcuts** for headings, bold, italic, strikethrough, code, links, bulleted, numbered and task lists, quotes, code blocks, tables and dividers. Each one toggles: press it again to take the formatting off.
+- **Lists that continue themselves.** Enter carries on a list, a task list or a quote and counts numbered items up; Enter on an empty item ends it. Tab and Shift+Tab indent and outdent.
+- **Preview that follows the cursor.** In Split mode the preview scrolls to the block you are typing in, and the outline jumps both panes.
+- **Saving is explicit.** ⌘S writes the file in one step, keeping its line endings. An "Edited" marker shows unsaved work, and closing or quitting asks first.
+- **No silent overwrites.** If another program changes the file while you have unsaved edits, mdview asks whether to reload it or keep your version. Without unsaved edits it just reloads.
+- **New files** from the start page, the toolbar menu or ⌘N: pick a name and start typing.
+- A line, column, word and character count under the editor.
+
+Files are saved as UTF-8.
+
 ## Everyday use
 
 - **Outline sidebar** that follows your reading position.
 - **Find** with match counts, next and previous.
 - **Links** to other Markdown files open in a new window. Web links open in your browser. Other files open in their default app, except programs, scripts, bundles, disk images and installer packages, which are revealed in the file manager instead of launched.
-- **Edit** hands the file to your editor; double-clicking empty space does the same.
+- **Open in external editor** hands the file to another editor when you want one.
 - **Export** as a standalone HTML file with images and math fonts embedded, as PDF, or print.
 - **Start page** with recent documents and a drop target when you launch without a file.
 - **Scroll memory** per file, and zoom that sticks.
@@ -71,16 +101,23 @@ Prefer to look first? Clone the repo and run `./install.sh`, or on macOS `./buil
 | macOS | Linux | Action |
 |---|---|---|
 | ⌘O | Ctrl+O | Open a file |
-| ⌘N | Ctrl+N | New window |
+| ⌘N | Ctrl+N | New file |
+| ⇧⌘N | Ctrl+Shift+N | New window |
+| ⌘E | Ctrl+E | Switch between reading and editing |
+| ⌘1 · ⌘2 · ⌘3 | Ctrl+1 · Ctrl+2 · Ctrl+3 | Read · Split · Edit |
+| ⌘S | Ctrl+S | Save |
+| ⌘B · ⌘I · ⌘K | Ctrl+B · Ctrl+I · Ctrl+K | Bold · italic · link |
 | ⌘F · ⌘G · ⇧⌘G | Ctrl+F · Ctrl+G · Ctrl+Shift+G | Find · next · previous |
 | ⇧⌘O | Ctrl+Shift+O | Toggle the outline sidebar |
 | ⌘+ · ⌘- · ⌘0 | Ctrl++ · Ctrl+- · Ctrl+0 | Zoom in · out · reset |
 | ⌘R | Ctrl+R or F5 | Re-render |
-| ⌘E | Ctrl+E | Edit in your editor |
+| ⌥⌘E | Ctrl+Alt+E | Open in an external editor |
 | ⌥⌘R | Ctrl+Alt+R | Reveal in Finder · show in Files |
 | ⇧⌘E | Ctrl+Shift+E | Export as HTML |
 | ⇧⌘P | Ctrl+Shift+P | Export as PDF |
 | ⌘P | Ctrl+P | Print |
+
+On macOS the Format menu lists a shortcut for every formatting command.
 
 ## How it stays private
 
@@ -109,14 +146,14 @@ macOS, with `defaults write one.sellab.mdview <key> <value>`:
 
 | Key | Values | Meaning |
 |---|---|---|
-| `EditorApp` | app name, bundle id, or path | App used by ⌘E. Default: VS Code, Cursor, Zed, Sublime Text, BBEdit, Nova or TextEdit, whichever is installed first |
+| `EditorApp` | app name, bundle id, or path | App used by Open in External Editor. Default: VS Code, Cursor, Zed, Sublime Text, BBEdit, Nova or TextEdit, whichever is installed first |
 | `appearance` | `system`, `light`, `dark` | Same as the View menu |
 
 Linux, in `~/.config/mdview/prefs.json`:
 
 | Key | Values | Meaning |
 |---|---|---|
-| `editor` | a command, e.g. `"code"` | Used by Ctrl+E. Otherwise the default app for `text/plain`, then `$VISUAL` or `$EDITOR` |
+| `editor` | a command, e.g. `"code"` | Used by Open in External Editor. Otherwise the default app for `text/plain`, then `$VISUAL` or `$EDITOR` |
 | `appearance` | `system`, `light`, `dark` | Same as the menu |
 </details>
 
@@ -130,7 +167,7 @@ mdview --which            print the current default app for Markdown
 mdview --snapshot OUT f   render f to OUT (.png, .pdf or .html) and exit
 ```
 
-`--snapshot` is what the test suite uses. `MDVIEW_SNAPSHOT_DELAY` (seconds) and, on macOS, `MDVIEW_SNAPSHOT_SIZE` (`WxH`) tune it.
+`--snapshot` is what the test suite uses. `MDVIEW_SNAPSHOT_DELAY` (seconds) and, on macOS, `MDVIEW_SNAPSHOT_SIZE` (`WxH`) and `MDVIEW_APPEARANCE` (`light` or `dark`) tune it. `MDVIEW_SNAPSHOT_JS` runs a script in the page before the capture, which is how `tests/editor_test.js` exercises the editor.
 </details>
 
 <details>
@@ -138,23 +175,30 @@ mdview --snapshot OUT f   render f to OUT (.png, .pdf or .html) and exit
 
 ```
 Sources/Shared/Core.swift       mdview:// scheme handler, root rules, page template, HTML export (macOS)
-Sources/App/main.swift          windows, menus, file watching, link routing (macOS)
+Sources/App/main.swift          windows, menus, saving, file watching, link routing (macOS)
 Sources/QuickLook/              Quick Look preview extension (macOS)
 linux/mdview.py                 the GTK edition, same page runtime
 linux/mdview.desktop            desktop entry template
-Resources/viewer.html           page template and CSS
-Resources/app.js                renderer setup, footnotes, math, mermaid, outline, find, start page
+Resources/viewer.html           page template and CSS: toolbar, editor, preview
+Resources/app.js                renderer, editor and its commands, modes, outline, find, start page
 Resources/vendor/               bundled libraries and their licenses
 samples/                        documents that exercise every supported feature
 tests/make_large.py             generates big documents for timing
+tests/editor_test.js            editor checks that run inside the real page
 install.sh                      one-command installer for both platforms
 build.sh                        macOS build: app, extension, ad-hoc signing, optional install
-.github/workflows/build.yml     builds and renders on macOS and Linux for every push
+packaging/macos.sh              universal app as .zip and .dmg
+packaging/linux.sh              tarball and .deb
+VERSION                         the version every build and package is stamped with
+.github/workflows/build.yml     builds, renders and runs the editor checks on macOS and Linux for every push
+.github/workflows/release.yml   packages and publishes a release when a v* tag is pushed
 ```
 
 macOS builds need only the Xcode Command Line Tools: `./build.sh` compiles the app and the Quick Look extension with `swiftc`, signs them ad hoc, and `--install` or `--default` copies the result to `/Applications`. The Linux edition is plain Python and runs straight from the checkout: `python3 linux/mdview.py file.md`.
 
-Every push builds both editions and renders the sample document to PDF, PNG and HTML on macOS and Linux runners, then times a generated 20,000-line document.
+Every push builds both editions and renders the sample document to PDF, PNG and HTML on macOS and Linux runners, runs the editor checks in the real page, then times a generated 20,000-line document.
+
+To cut a release, set `VERSION`, add the notes to `docs/release-notes.md`, and push a matching tag (`v2.0.0` for `2.0.0`).
 </details>
 
 <details>
@@ -162,7 +206,7 @@ Every push builds both editions and renders the sample document to PDF, PNG and 
 
 | Document | Render time |
 |---|---|
-| 20,000 lines, 600 KB, 400 code blocks | about 250 ms |
+| 20,000 lines, 600 KB, 400 code blocks | about 500 ms |
 | 100,000 lines, 3 MB | about 1.2 s |
 
 Code blocks above 40,000 characters are shown without highlighting to keep that true. Mermaid is loaded only when a document contains a diagram.

@@ -8,8 +8,8 @@
   <key>CFBundleExecutable</key><string>MDView</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleSignature</key><string>????</string>
-  <key>CFBundleShortVersionString</key><string>1.1</string>
-  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleShortVersionString</key><string>2.0.0</string>
+  <key>CFBundleVersion</key><string>3</string>
   <key>CFBundleIconFile</key><string>MDView</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
@@ -23,7 +23,7 @@
   <array>
     <dict>
       <key>CFBundleTypeName</key><string>Markdown Document</string>
-      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
       <key>LSHandlerRank</key><string>Default</string>
       <key>LSItemContentTypes</key>
       <array>
