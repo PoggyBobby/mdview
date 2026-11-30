@@ -2,9 +2,11 @@ name: release
 
 # A pushed tag like v2.3.0 (made by scripts/release.sh) goes through: checks -> full tests on both platforms ->
 # packages -> published release. If any step fails nothing is published, so installed copies never see a broken update.
+# It can also be started by hand from the Actions tab as a rehearsal: everything runs except the final publish.
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,13 +15,13 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: The tag matches VERSION, has release notes, and sits on main
         run: |
           V=$(tr -d '[:space:]' < VERSION)
-          test "v$V" = "$GITHUB_REF_NAME"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then test "v$V" = "$GITHUB_REF_NAME"; fi
           grep -q "^## $V\$" CHANGELOG.md
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
 
@@ -32,7 +34,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Package (universal app)
         run: packaging/macos.sh
       - name: Both architectures are present and the app renders
@@ -41,7 +43,7 @@ jobs:
           lipo -archs build/MDView.app/Contents/MacOS/MDView | grep -q arm64
           MDVIEW_SNAPSHOT_DELAY=5 build/MDView.app/Contents/MacOS/MDView --snapshot out.html samples/Sample.md
           grep -q 'class="footnotes"' out.html
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos
           path: dist/MDView-macos.zip
@@ -51,7 +53,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Package (tarball and .deb)
         run: packaging/linux.sh
       - name: The .deb installs and renders
@@ -60,7 +62,7 @@ jobs:
           sudo apt-get install -y ./dist/mdview.deb xvfb
           MDVIEW_SNAPSHOT_DELAY=5 xvfb-run -a -s "-screen 0 1200x2400x24" mdview --snapshot out.html samples/Sample.md
           grep -q 'class="footnotes"' out.html
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux
           path: |
@@ -73,8 +75,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -82,10 +84,11 @@ jobs:
         run: cd dist && sha256sum MDView-macos.zip mdview-linux.tar.gz mdview.deb > SHA256SUMS && cat SHA256SUMS
       - name: Release notes from CHANGELOG.md
         run: |
-          V=${GITHUB_REF_NAME#v}
+          V=$(tr -d '[:space:]' < VERSION)
           awk -v v="$V" '/^## /{on=($2==v); next} on' CHANGELOG.md > notes.md
           test -s notes.md
       - name: Publish
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
