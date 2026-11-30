@@ -41,7 +41,7 @@ jobs:
           lipo -archs build/MDView.app/Contents/MacOS/MDView | grep -q arm64
           MDVIEW_SNAPSHOT_DELAY=5 build/MDView.app/Contents/MacOS/MDView --snapshot out.html samples/Sample.md
           grep -q 'class="footnotes"' out.html
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos
           path: dist/MDView-macos.zip
@@ -60,7 +60,7 @@ jobs:
           sudo apt-get install -y ./dist/mdview.deb xvfb
           MDVIEW_SNAPSHOT_DELAY=5 xvfb-run -a -s "-screen 0 1200x2400x24" mdview --snapshot out.html samples/Sample.md
           grep -q 'class="footnotes"' out.html
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux
           path: |

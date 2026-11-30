@@ -24,7 +24,7 @@ jobs:
       - name: Full test suite
         run: tests/run.sh
       - name: Keep the built app
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: MDView-macOS-test-build
           path: build/MDView.app
